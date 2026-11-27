@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { getDb } from './db.ts';
-import { loadTagBooks, TagBookRow } from './storage.ts';
+import { loadTagBooks, streamRows, TagBookRow } from './storage.ts';
 
 // Every tag harvest stops at the shelf cap (25 pages x 50 books = 1,250), so a
 // tag's xref row count ABOVE that is harvest drift — extra (tag, position) rows
@@ -37,19 +37,73 @@ export interface TagCoverageInputs {
   ratingsByBook: Map<string, number>;
 }
 
-export function loadTagCoverageInputs(): TagCoverageInputs {
-  const rows = loadTagBooks();
-  const db = getDb();
+// Streaming variant used by the static site: the report only needs (tag, book)
+// pairs, not the full TagBookRow projection with position/shelved timestamps.
+export function* streamTagBookRows(): Generator<TagBookRow> {
+  for (const row of streamRows<{ tag_name: string; book_id: string; harvested_at: string }>(
+    'SELECT tag_name, book_id, harvested_at FROM tag_books',
+  )) {
+    yield {
+      tagName: String(row.tag_name),
+      bookId: String(row.book_id),
+      harvestedAt: String(row.harvested_at ?? ''),
+    };
+  }
+}
+
+export function loadTagCoverageRatings(): Map<string, number> {
   const ratingsByBook = new Map<string, number>();
-  const ratingRows = db.prepare(`
+  for (const r of streamRows<{ id: string; ratings: number | null }>(`
     SELECT DISTINCT t.book_id AS id, b.ratings AS ratings
     FROM tag_books t JOIN books b ON b.id = t.book_id
     WHERE b.ratings IS NOT NULL
-  `).all() as { id: string; ratings?: number | null }[];
-  for (const r of ratingRows) {
-    if (r.ratings != null) ratingsByBook.set(r.id, Number(r.ratings));
+  `)) {
+    if (r.ratings != null) ratingsByBook.set(String(r.id), Number(r.ratings));
   }
-  return { rows, ratingsByBook };
+  return ratingsByBook;
+}
+
+export function loadTagCoverageInputs(): TagCoverageInputs {
+  return { rows: loadTagBooks(), ratingsByBook: loadTagCoverageRatings() };
+}
+
+// Terminal display width: CJK and fullwidth chars occupy two columns.
+function charWidth(ch: string): number {
+  return /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE1F\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(
+    ch,
+  )
+    ? 2
+    : 1;
+}
+
+export function terminalDisplayWidth(s: string): number {
+  return [...s].reduce((w, ch) => w + charWidth(ch), 0);
+}
+
+// Arabic/Hebrew tag names are RTL. Without an isolate, a terminal's bidi
+// algorithm pulls the neutral padding spaces (and sometimes the following
+// numeric cells) into the RTL run, so every column after the tag looks shifted
+// on those rows. LRI/PDI pins the tag as one self-contained unit while leaving
+// the numbers in the surrounding LTR paragraph.
+const RTL_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
+export function isolateRtl(s: string): string {
+  return RTL_RE.test(s) ? `\u2066${s}\u2069` : s;
+}
+
+// Fixed-width tag cell shared by the header and every streamed row. The width
+// comes from ALL tags so rows can print immediately instead of buffering.
+export function createTagCellFormatter(
+  tags: Iterable<string>,
+  genreSet: ReadonlySet<string>,
+): (tag: string) => string {
+  const maxLen = Math.max(
+    ...[...tags].map((t) => terminalDisplayWidth(t) + (genreSet.has(t) ? 8 : 0)),
+    'tag'.length,
+  );
+  return (tag: string) => {
+    const decorated = genreSet.has(tag) ? `${tag} (genre)` : tag;
+    return isolateRtl(decorated) + ' '.repeat(Math.max(0, maxLen - terminalDisplayWidth(decorated)));
+  };
 }
 
 // Greedy approximate set-cover: repeatedly pick the tag that adds the most NEW
@@ -59,7 +113,7 @@ export function loadTagCoverageInputs(): TagCoverageInputs {
 // carrying the cumulative unique-books covered and the running % of all
 // unique books.
 export function computeTagCoverage(
-  rows: TagBookRow[],
+  rows: Iterable<TagBookRow>,
   limit: number,
   ratingsByBook?: Map<string, number>,
   onPick?: (row: TagCoverageRow, index: number) => void,
@@ -202,11 +256,6 @@ export async function runTagCoverage(options: { limit?: string | number } = {}):
   const allTags = [...new Set(rows.map(r => r.tagName))];
   const totalBooks = new Set(rows.map(r => r.bookId)).size;
 
-  // Approximate terminal display width: CJK and fullwidth chars occupy 2 columns.
-  const charWidth = (ch: string): number =>
-    /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE10-\uFE1F\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/.test(ch) ? 2 : 1;
-  const displayWidth = (s: string): number =>
-    [...s].reduce((w, ch) => w + charWidth(ch), 0);
   const RANK_W = 3;
   const TAG_W = 14;
   const BOOKS_W = 10;
@@ -216,10 +265,7 @@ export async function runTagCoverage(options: { limit?: string | number } = {}):
   const PCT_W = 8;
   const COL_SP = 3;
   const divCols = 8;
-  // Column width is fixed up front from ALL tags (not the chosen subset), so
-  // rows can stream out as they are picked instead of buffering until 100%.
-  const maxLen = Math.max(...allTags.map(t => displayWidth(t) + (genreSet.has(t) ? 8 : 0)), 'tag'.length);
-  const padTag = (t: string) => t + ' '.repeat(Math.max(0, maxLen - displayWidth(t)));
+  const padTag = createTagCellFormatter(allTags, genreSet);
   const padCell = (s: string, w: number) => s.padStart(w, ' ');
   const formatCompact = (n?: number): string => {
     if (n == null) return '—';
@@ -269,14 +315,15 @@ export async function runTagCoverage(options: { limit?: string | number } = {}):
     else pctColored = chalk.white(padCell(row.pct.toFixed(1) + '%', PCT_W));
 
     let marker = '';
-    if (crossed.size < thresholds.length && row.pct >= thresholds[crossed.size]) {
-      crossed.add(thresholds[crossed.size]);
-      marker = `  🎯 ${thresholds[crossed.size]}%`;
+    const nextThreshold = thresholds[crossed.size];
+    if (nextThreshold !== undefined && row.pct >= nextThreshold) {
+      crossed.add(nextThreshold);
+      marker = `  🎯 ${nextThreshold}%`;
     }
 
     const line = [
       padCell(rank, RANK_W),
-      padTag(genreSet.has(row.tag) ? `${row.tag} (genre)` : row.tag),
+      padTag(row.tag),
       padCell(tagBooks, BOOKS_W),
       avgRatings,
       padCell(row.newBooks.toLocaleString(), ADDED_W),

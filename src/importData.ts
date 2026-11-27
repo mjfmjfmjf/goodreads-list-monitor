@@ -12,6 +12,12 @@ import { ratingsStatsColumns } from './ratingsStats.ts';
 //     blank/bad ('' / 'Unknown' / 0 / null). Never overwrite a good value.
 //   - Genres: UNION — merge distinct imported genres into the existing set
 //     (adopt all imported genres when the DB has none).
+//   - list_books: membership ledger — earliest first_seen, latest last_seen,
+//     metrics only from a strictly newer sighting, first gone_at kept until a
+//     newer reappearance clears it.
+//   - list_sitemap_lists: monotonic ledger — earliest first_sitemap_date,
+//     latest last_sitemap_date, newest lastmod, compared as timestamps while
+//     keeping the raw exported strings. Never re-stamps first_seen-style values.
 // No network; reads the gz files and writes to the local DB in a transaction.
 
 const BLANK_SENTINELS = new Set(['unknown', 'null', 'unknown author', 'n/a']);
@@ -400,6 +406,8 @@ export interface ImportCounts {
   authorSlugsInserted?: number; authorSlugsUpdated?: number;
   listTagWalkHistoryInserted?: number; listTagWalkHistoryUpdated?: number;
   listMetaInserted?: number; listMetaUpdated?: number;
+  listBooksInserted?: number; listBooksUpdated?: number;
+  listSitemapListsInserted?: number; listSitemapListsUpdated?: number;
   popularByDateInserted: number; popularByDateUpdated: number; popularByDateSkipped: number;
   tagTailsInserted: number; tagTailsUpdated: number;
   tagTailStateInserted: number; tagTailStateUpdated: number;
@@ -1177,6 +1185,9 @@ export async function importListsFile(
 // PK list_id. Immutable fields (created_at, creator_*) only fill in; mutable
 // counts fill in only when the local value is blank (fill-blank-only, matching
 // the import philosophy). first_seen keeps the earliest, last_seen the latest.
+// last_changed keeps the latest observed content change and num_changed the
+// highest count seen; they are monotonic and never summed across databases
+// (two exports can describe the same change).
 export interface ListMetaImportRow {
   listId: string;
   numBooks: number | null;
@@ -1188,6 +1199,8 @@ export interface ListMetaImportRow {
   numLikes: number | null;
   metaMissing: number | null;
   isStatic: number | null;
+  numChanged: number | null;
+  lastChanged: string | null;
   firstSeen: string | null;
   lastSeen: string | null;
 }
@@ -1219,6 +1232,8 @@ export function decodeListMetaRow(headers: string[], fields: (string | null)[]):
     numLikes: num(get('num_likes')),
     metaMissing: boolInt(get('meta_missing')),
     isStatic: boolInt(get('is_static')),
+    numChanged: num(get('num_changed')),
+    lastChanged: get('last_changed') || null,
     firstSeen: get('first_seen') || null,
     lastSeen: get('last_seen') || null,
   };
@@ -1230,8 +1245,8 @@ export async function importListMetaFile(
   counts: ImportCounts
 ): Promise<{ total: number }> {
   const upsert = db.prepare(`
-    INSERT INTO list_meta (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, meta_missing, is_static, first_seen, last_seen)
-    VALUES (@listId, @numBooks, @numVoters, @createdAt, @createdAtRaw, @creatorId, @creatorName, @numLikes, @metaMissing, @isStatic, @firstSeen, @lastSeen)
+    INSERT INTO list_meta (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, meta_missing, is_static, num_changed, last_changed, first_seen, last_seen)
+    VALUES (@listId, @numBooks, @numVoters, @createdAt, @createdAtRaw, @creatorId, @creatorName, @numLikes, @metaMissing, @isStatic, @numChanged, @lastChanged, @firstSeen, @lastSeen)
     ON CONFLICT(list_id) DO UPDATE SET
       num_books = COALESCE(list_meta.num_books, excluded.num_books),
       num_voters = COALESCE(list_meta.num_voters, excluded.num_voters),
@@ -1242,6 +1257,12 @@ export async function importListMetaFile(
       num_likes = COALESCE(list_meta.num_likes, excluded.num_likes),
       meta_missing = CASE WHEN excluded.meta_missing = 1 OR list_meta.meta_missing = 1 THEN 1 ELSE 0 END,
       is_static = CASE WHEN excluded.is_static = 1 OR list_meta.is_static = 1 THEN 1 ELSE 0 END,
+      num_changed = MAX(COALESCE(list_meta.num_changed, 0), COALESCE(excluded.num_changed, 0)),
+      last_changed = CASE
+        WHEN excluded.last_changed IS NULL THEN list_meta.last_changed
+        WHEN list_meta.last_changed IS NULL THEN excluded.last_changed
+        WHEN excluded.last_changed > list_meta.last_changed THEN excluded.last_changed
+        ELSE list_meta.last_changed END,
       first_seen = MIN(list_meta.first_seen, excluded.first_seen),
       last_seen = MAX(list_meta.last_seen, excluded.last_seen)
   `);
@@ -1257,6 +1278,8 @@ export async function importListMetaFile(
       ...row,
       metaMissing: row.metaMissing ?? 0,
       isStatic: row.isStatic ?? 0,
+      numChanged: row.numChanged ?? 0,
+      lastChanged: row.lastChanged ?? null,
       firstSeen: row.firstSeen ?? now,
       lastSeen: row.lastSeen ?? now,
       isNew: !find.get(row.listId),
@@ -1271,6 +1294,226 @@ export async function importListMetaFile(
         upsert.run(p);
         if (p.isNew) (counts.listMetaInserted = (counts.listMetaInserted || 0) + 1);
         else (counts.listMetaUpdated = (counts.listMetaUpdated || 0) + 1);
+      }
+    });
+    tx(batch);
+  }
+  return { total };
+}
+
+// ── list_sitemap_lists import (report-facing sitemap-membership ledger) ──
+// PK list_id. Shipped in the sanitized export so the sitemap-gap report can be
+// rebuilt on a restored DB. This ledger is monotonic: first_sitemap_date keeps
+// the EARLIEST timestamp, last_sitemap_date the LATEST, and last_sitemap_lastmod
+// the NEWEST. Comparisons use SQLite julianday() (so offset-bearing stamps sort
+// chronologically) while the stored value is always the raw imported string.
+// Blanks/invalid stamps never displace a good value, and first is never
+// re-stamped to import time. Batched upserts stay idempotent on replay.
+export interface ListSitemapListImportRow {
+  listId: string;
+  firstSitemapDate: string;
+  lastSitemapDate: string;
+  lastSitemapLastmod?: string;
+}
+
+export function decodeListSitemapListRow(headers: string[], fields: (string | null)[]): ListSitemapListImportRow | null {
+  const get = (name: string) => {
+    const ix = headers.indexOf(name);
+    return ix >= 0 ? fields[ix] : null;
+  };
+  const listId = get('list_id');
+  const firstSitemapDate = get('first_sitemap_date');
+  const lastSitemapDate = get('last_sitemap_date');
+  if (!listId || !firstSitemapDate || !lastSitemapDate) return null;
+  // Both columns are NOT NULL and every merge compares timestamps, so a row
+  // with an unparseable required stamp cannot be merged safely.
+  if (Number.isNaN(Date.parse(firstSitemapDate)) || Number.isNaN(Date.parse(lastSitemapDate))) return null;
+  return {
+    listId,
+    firstSitemapDate,
+    lastSitemapDate,
+    lastSitemapLastmod: get('last_sitemap_lastmod') ?? undefined,
+  };
+}
+
+export async function importListSitemapListsFile(
+  db: import('better-sqlite3').Database,
+  file: string,
+  counts: ImportCounts
+): Promise<{ total: number }> {
+  const upsert = db.prepare(`
+    INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+    VALUES (@listId, @firstSitemapDate, @lastSitemapDate, @lastSitemapLastmod)
+    ON CONFLICT(list_id) DO UPDATE SET
+      first_sitemap_date = CASE
+        WHEN julianday(excluded.first_sitemap_date) IS NULL THEN list_sitemap_lists.first_sitemap_date
+        WHEN julianday(list_sitemap_lists.first_sitemap_date) IS NULL
+          OR julianday(excluded.first_sitemap_date) < julianday(list_sitemap_lists.first_sitemap_date)
+        THEN excluded.first_sitemap_date
+        ELSE list_sitemap_lists.first_sitemap_date END,
+      last_sitemap_date = CASE
+        WHEN julianday(excluded.last_sitemap_date) IS NULL THEN list_sitemap_lists.last_sitemap_date
+        WHEN julianday(list_sitemap_lists.last_sitemap_date) IS NULL
+          OR julianday(excluded.last_sitemap_date) > julianday(list_sitemap_lists.last_sitemap_date)
+        THEN excluded.last_sitemap_date
+        ELSE list_sitemap_lists.last_sitemap_date END,
+      last_sitemap_lastmod = CASE
+        WHEN excluded.last_sitemap_lastmod IS NULL OR TRIM(excluded.last_sitemap_lastmod) = ''
+          OR julianday(excluded.last_sitemap_lastmod) IS NULL
+          THEN list_sitemap_lists.last_sitemap_lastmod
+        WHEN julianday(list_sitemap_lists.last_sitemap_lastmod) IS NULL
+          OR julianday(excluded.last_sitemap_lastmod) > julianday(list_sitemap_lists.last_sitemap_lastmod)
+          THEN excluded.last_sitemap_lastmod
+        ELSE list_sitemap_lists.last_sitemap_lastmod END
+  `);
+  const find = db.prepare('SELECT 1 FROM list_sitemap_lists WHERE list_id = ?');
+  let batch: { listId: string; firstSitemapDate: string; lastSitemapDate: string; lastSitemapLastmod: string | null; isNew: boolean }[] = [];
+  let total = 0;
+  await readCsvGz(file, (headers, fields) => {
+    const row = decodeListSitemapListRow(headers, fields);
+    if (!row) return;
+    total++;
+    batch.push({
+      listId: row.listId,
+      firstSitemapDate: row.firstSitemapDate,
+      lastSitemapDate: row.lastSitemapDate,
+      lastSitemapLastmod: row.lastSitemapLastmod || null,
+      isNew: !find.get(row.listId),
+    });
+    if (batch.length >= 20_000) { flush(); batch = []; }
+  });
+  flush();
+
+  function flush(): void {
+    const tx = db.transaction((rows: typeof batch) => {
+      for (const p of rows) {
+        upsert.run(p);
+        if (p.isNew) counts.listSitemapListsInserted = (counts.listSitemapListsInserted || 0) + 1;
+        else counts.listSitemapListsUpdated = (counts.listSitemapListsUpdated || 0) + 1;
+      }
+    });
+    tx(batch);
+  }
+  return { total };
+}
+
+// ── list_books import (newer-sighting-wins membership ledger) ──────
+// PK (list_id, book_id). first_seen keeps the EARLIEST observation and
+// last_seen the LATEST. votes/score/position/reported_rank come only from a
+// strictly newer last_seen; NULL imported metrics preserve the stored value.
+// gone_at keeps the earliest confirmed absence; a strictly newer active row
+// clears it (reappearance), while an older replay never resurrects or re-gones.
+export interface ListBookImportRow {
+  listId: string;
+  bookId: string;
+  firstSeen: string;
+  lastSeen: string;
+  goneAt?: string | null;
+  votes?: number | null;
+  score?: number | null;
+  position?: number | null;
+  reportedRank?: number | null;
+}
+
+export function decodeListBookRow(headers: string[], fields: (string | null)[]): ListBookImportRow | null {
+  const get = (name: string) => {
+    const ix = headers.indexOf(name);
+    return ix >= 0 ? fields[ix] : null;
+  };
+  const listId = get('list_id');
+  const bookId = get('book_id');
+  const firstSeen = get('first_seen');
+  const lastSeen = get('last_seen');
+  if (!listId || !bookId || !firstSeen || !lastSeen) return null;
+  // Every comparison below is chronological; unusable stamps cannot merge.
+  if (Number.isNaN(Date.parse(firstSeen)) || Number.isNaN(Date.parse(lastSeen))) return null;
+  const goneAt = get('gone_at') || null;
+  if (goneAt && Number.isNaN(Date.parse(goneAt))) return null;
+  const num = (v: string | null): number | null => {
+    if (v == null || v === '') return null;
+    const n = parseInt(v, 10);
+    return Number.isNaN(n) ? null : n;
+  };
+  return {
+    listId,
+    bookId,
+    firstSeen,
+    lastSeen,
+    goneAt,
+    votes: num(get('votes')),
+    score: num(get('score')),
+    position: num(get('position')),
+    reportedRank: num(get('reported_rank')),
+  };
+}
+
+export async function importListBooksFile(
+  db: import('better-sqlite3').Database,
+  file: string,
+  counts: ImportCounts
+): Promise<{ total: number }> {
+  const upsert = db.prepare(`
+    INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank)
+    VALUES (@listId, @bookId, @firstSeen, @lastSeen, @goneAt, @votes, @score, @position, @reportedRank)
+    ON CONFLICT(list_id, book_id) DO UPDATE SET
+      first_seen = CASE
+        WHEN julianday(excluded.first_seen) IS NULL THEN list_books.first_seen
+        WHEN julianday(list_books.first_seen) IS NULL
+          OR julianday(excluded.first_seen) < julianday(list_books.first_seen)
+        THEN excluded.first_seen
+        ELSE list_books.first_seen END,
+      last_seen = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen)
+        THEN excluded.last_seen
+        ELSE list_books.last_seen END,
+      gone_at = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen) THEN
+          CASE
+            WHEN excluded.gone_at IS NULL THEN NULL
+            WHEN list_books.gone_at IS NULL THEN excluded.gone_at
+            WHEN julianday(excluded.gone_at) < julianday(list_books.gone_at) THEN excluded.gone_at
+            ELSE list_books.gone_at
+          END
+        ELSE list_books.gone_at END,
+      votes = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen)
+        THEN COALESCE(excluded.votes, list_books.votes)
+        ELSE list_books.votes END,
+      score = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen)
+        THEN COALESCE(excluded.score, list_books.score)
+        ELSE list_books.score END,
+      position = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen)
+        THEN COALESCE(excluded.position, list_books.position)
+        ELSE list_books.position END,
+      reported_rank = CASE
+        WHEN julianday(excluded.last_seen) > julianday(list_books.last_seen)
+        THEN COALESCE(excluded.reported_rank, list_books.reported_rank)
+        ELSE list_books.reported_rank END
+  `);
+  const find = db.prepare('SELECT 1 FROM list_books WHERE list_id = ? AND book_id = ?');
+  let batch: (ListBookImportRow & { isNew: boolean })[] = [];
+  let total = 0;
+  await readCsvGz(file, (headers, fields) => {
+    const row = decodeListBookRow(headers, fields);
+    if (!row) return;
+    total++;
+    batch.push({
+      ...row,
+      goneAt: row.goneAt ?? null,
+      isNew: !find.get(row.listId, row.bookId),
+    });
+    if (batch.length >= 20_000) { flush(); batch = []; }
+  });
+  flush();
+
+  function flush(): void {
+    const tx = db.transaction((rows: typeof batch) => {
+      for (const p of rows) {
+        upsert.run(p);
+        if (p.isNew) counts.listBooksInserted = (counts.listBooksInserted || 0) + 1;
+        else counts.listBooksUpdated = (counts.listBooksUpdated || 0) + 1;
       }
     });
     tx(batch);
@@ -1581,6 +1824,8 @@ export interface ImportOptions {
   authorSlugsFile?: string;
   listTagWalkHistoryFile?: string;
   listMetaFile?: string;
+  listBooksFile?: string;
+  listSitemapListsFile?: string;
   popularByDateFile?: string;
   tagTailsFile?: string;
   tagTailStateFile?: string;
@@ -1590,8 +1835,8 @@ export async function importData(
   db: import('better-sqlite3').Database,
   options: ImportOptions
 ): Promise<ImportCounts> {
-  if (!options.booksFile && !options.authorsFile && !options.tagBooksFile && !options.genresFile && !options.xrefFile && !options.bookPageFile && !options.tagStatsFile && !options.shelfTagDirectoryFile && !options.listsFile && !options.listTagsFile && !options.authorSlugsFile && !options.listTagWalkHistoryFile && !options.listMetaFile && !options.popularByDateFile && !options.tagTailsFile && !options.tagTailStateFile) {
-    throw new Error('Provide at least one of --books, --authors, --tagBooks, --genres, --xref, --bookPage, --tagStats, --shelfTagDirectory, --lists, --listTags, --authorSlugs, --listTagWalkHistory, --listMeta, --popularByDate, --tagTails, or --tagTailState file paths.');
+  if (!options.booksFile && !options.authorsFile && !options.tagBooksFile && !options.genresFile && !options.xrefFile && !options.bookPageFile && !options.tagStatsFile && !options.shelfTagDirectoryFile && !options.listsFile && !options.listTagsFile && !options.authorSlugsFile && !options.listTagWalkHistoryFile && !options.listMetaFile && !options.listBooksFile && !options.listSitemapListsFile && !options.popularByDateFile && !options.tagTailsFile && !options.tagTailStateFile) {
+    throw new Error('Provide at least one of --books, --authors, --tagBooks, --genres, --xref, --bookPage, --tagStats, --shelfTagDirectory, --lists, --listTags, --authorSlugs, --listTagWalkHistory, --listMeta, --listBooks, --listSitemapLists, --popularByDate, --tagTails, or --tagTailState file paths.');
   }
   const counts: ImportCounts = {
     booksInserted: 0, booksUpdated: 0, booksSkipped: 0,
@@ -1607,6 +1852,8 @@ export async function importData(
     authorSlugsInserted: 0, authorSlugsUpdated: 0,
     listTagWalkHistoryInserted: 0, listTagWalkHistoryUpdated: 0,
     listMetaInserted: 0, listMetaUpdated: 0,
+    listBooksInserted: 0, listBooksUpdated: 0,
+    listSitemapListsInserted: 0, listSitemapListsUpdated: 0,
     popularByDateInserted: 0, popularByDateUpdated: 0, popularByDateSkipped: 0,
     tagTailsInserted: 0, tagTailsUpdated: 0,
     tagTailStateInserted: 0, tagTailStateUpdated: 0,
@@ -1625,6 +1872,8 @@ export async function importData(
   if (options.authorSlugsFile) await importAuthorSlugsFile(db, options.authorSlugsFile, counts);
   if (options.listTagWalkHistoryFile) await importListTagWalkHistoryFile(db, options.listTagWalkHistoryFile, counts);
   if (options.listMetaFile) await importListMetaFile(db, options.listMetaFile, counts);
+  if (options.listBooksFile) await importListBooksFile(db, options.listBooksFile, counts);
+  if (options.listSitemapListsFile) await importListSitemapListsFile(db, options.listSitemapListsFile, counts);
   if (options.popularByDateFile) await importPopularByDateFile(db, options.popularByDateFile, counts);
   if (options.tagTailsFile) await importTagTailsFile(db, options.tagTailsFile, counts);
   if (options.tagTailStateFile) await importTagTailStateFile(db, options.tagTailStateFile, counts);
@@ -1648,6 +1897,8 @@ export function printImportResult(counts: ImportCounts, ratingPolicy: 'keep' | '
   console.log(chalk.white(`  auth_slugs:  ${(counts as any).authorSlugsInserted || 0} inserted, ${(counts as any).authorSlugsUpdated || 0} updated`));
   console.log(chalk.white(`  walk_hist:   ${(counts as any).listTagWalkHistoryInserted || 0} inserted, ${(counts as any).listTagWalkHistoryUpdated || 0} updated`));
   console.log(chalk.white(`  list_meta:   ${(counts as any).listMetaInserted || 0} inserted, ${(counts as any).listMetaUpdated || 0} updated`));
+  console.log(chalk.white(`  list_books:  ${counts.listBooksInserted ?? 0} inserted, ${counts.listBooksUpdated ?? 0} updated (newer sighting wins; first gone_at kept)`));
+  console.log(chalk.white(`  sitemaps:    ${counts.listSitemapListsInserted ?? 0} inserted, ${counts.listSitemapListsUpdated ?? 0} updated (earliest first / latest last / newest lastmod)`));
   console.log(chalk.white(`  pop_by_date: ${counts.popularByDateInserted} inserted, ${counts.popularByDateUpdated} updated, ${counts.popularByDateSkipped} skipped (older scrape)`));
   console.log(chalk.white(`  tag_tails:   ${counts.tagTailsInserted} inserted, ${counts.tagTailsUpdated} updated`));
   console.log(chalk.white(`  tag_state:   ${counts.tagTailStateInserted} inserted, ${counts.tagTailStateUpdated} updated`));

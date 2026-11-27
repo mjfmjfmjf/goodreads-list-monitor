@@ -11,11 +11,12 @@ vi.hoisted(() => {
 
 const DB_FILE = process.env.GOODREADS_DB_PATH!;
 
-import { topStarLevel, parseRating, starBucket, renderRatings, readingDays, renderStats, computeTagCounts, computeGenreVotes, computeGenreVoteByBook, renderTags, SectionContext } from './yearInBooks.ts';
+import { topStarLevel, parseRating, starBucket, renderRatings, readingDays, renderStats, computeTagCounts, computeGenreVotes, computeGenreVoteByBook, renderTags, mergeLiveReads, SectionContext } from './yearInBooks.ts';
 import type { TagBookRow } from './storage.ts';
 import { closeDb, getDb } from './db.ts';
 import { upsertTagBooks, replaceGenreTagXref } from './storage.ts';
-import { LibraryEntry } from './libraryExport.ts';
+import { LibraryEntry, LibraryExport } from './libraryExport.ts';
+import { readInYear } from './library.ts';
 
 afterAll(() => {
   closeDb();
@@ -501,5 +502,55 @@ describe('renderTags', () => {
     const voteCtx = { ...ctx(1), voteGenres: true, voteBooks: 'nope' };
     const lines = renderTags(voteCtx).map(strip);
     expect(lines.some(l => l.includes('no book voted for "nope" — check the genre list above'))).toBe(true);
+  });
+});
+
+describe('mergeLiveReads', () => {
+  function library(entries: LibraryEntry[]): LibraryExport {
+    return {
+      sourcePath: 'test.csv',
+      totalEntries: entries.length,
+      reviewedEntries: entries.length,
+      reviewedById: new Set(entries.map(e => e.id)),
+      reviewedByTitleAuthor: new Set(),
+      entries
+    };
+  }
+
+  it('adds new ids, replaces changed rows, and leaves unchanged reads alone', () => {
+    const lib = library([
+      entry('4', { id: 'same', title: 'Same', dateRead: '2026/01/02', review: 'cached review' }),
+      entry('3', { id: 'reread', title: 'Reread', dateRead: '2020/02/13', publisher: 'Tor' }),
+      entry('2', { id: 'started', title: 'Started', shelf: 'currently-reading', dateRead: '' })
+    ]);
+    const live = [
+      entry('5', { id: 'same', title: 'Same', dateRead: '2026/01/02', review: 'live review' }),
+      entry('5', { id: 'reread', title: 'Reread', dateRead: '2026/11/08', publisher: '' }),
+      entry('5', { id: 'started', title: 'Started', dateRead: '2026/11/17' }),
+      entry('5', { id: 'new', title: 'New', dateRead: '2026/11/21' })
+    ];
+
+    expect(mergeLiveReads(lib, live)).toEqual({ added: 1, updated: 2 });
+    expect(lib.entries.map(e => e.id)).toEqual(['same', 'reread', 'started', 'new']);
+    expect(lib.entries[0].review).toBe('cached review');
+    expect(lib.entries[1]).toMatchObject({ dateRead: '2026/11/08', publisher: 'Tor' });
+    expect(lib.entries[2].shelf).toBe('read');
+    expect(lib.reviewedById.has('new')).toBe(true);
+    expect(readInYear(lib, '2026').map(e => e.id)).toEqual(['same', 'reread', 'started', 'new']);
+  });
+
+  it('dedupes repeated live ids and ignores entries already current', () => {
+    const lib = library([
+      entry('4', { id: 'same', dateRead: '2026/01/02' })
+    ]);
+    const live = [
+      entry('5', { id: 'same', dateRead: '2026/01/02' }),
+      entry('5', { id: 'dup', dateRead: '2026/01/03' }),
+      entry('5', { id: 'dup', dateRead: '2026/01/04' })
+    ];
+
+    expect(mergeLiveReads(lib, live)).toEqual({ added: 1, updated: 0 });
+    expect(lib.entries).toHaveLength(2);
+    expect(lib.entries.find(e => e.id === 'dup')?.dateRead).toBe('2026/01/03');
   });
 });

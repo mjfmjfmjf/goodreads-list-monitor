@@ -227,6 +227,29 @@ function wrapStatements(db: Database.Database): void {
   }) as any;
 }
 
+// better-sqlite3 retains a small amount of memory per prepared statement when
+// the same SQL is prepared repeatedly with bound parameters (measured ~62
+// bytes/call even after forced GC). Hot crawlers call loadConfig(),
+// getAuthorById(), and the author upserts once per book/list, so prepare those
+// SQL strings once per connection instead. WeakMap keeps the cache tied to the
+// connection lifetime; tests that close/reopen getDb() cannot see stale stmts.
+type PreparedStatement = Database.Statement<any[], unknown>;
+const statementCacheByDb = new WeakMap<object, Map<string, PreparedStatement>>();
+
+export function cachedPrepare(db: Database.Database, sql: string): PreparedStatement {
+  let bySql = statementCacheByDb.get(db);
+  if (!bySql) {
+    bySql = new Map();
+    statementCacheByDb.set(db, bySql);
+  }
+  let stmt = bySql.get(sql);
+  if (!stmt) {
+    stmt = db.prepare(sql);
+    bySql.set(sql, stmt);
+  }
+  return stmt;
+}
+
 export function getDb(): Database.Database {
   if (!_db) {
     _db = new Database(DB_PATH);
@@ -652,13 +675,43 @@ function initSchema(db: Database.Database) {
       -- Number of completed scrapes (1 on first, +1 per re-crawl).
       num_scraped INTEGER,
       -- Books returned by the last completed crawl (0 for a gone 404/410 list).
-      num_books_scraped INTEGER
+      num_books_scraped INTEGER,
+      -- Membership reconciliation state (separate from scrape counts so a
+      -- reconciliation-only pass does not inflate num_scraped).
+      last_reconciled_at TEXT,
+      reachable_capped INTEGER NOT NULL DEFAULT 0
     );
+
+    -- One row per observed (list, book) membership. Per-observation metrics
+    -- describe the latest sighting; gone_at keeps the FIRST confirmed absence
+    -- and is cleared only by a newer reappearance.
+    CREATE TABLE IF NOT EXISTS list_books (
+      list_id       TEXT NOT NULL,
+      book_id       TEXT NOT NULL,
+      first_seen    TEXT NOT NULL,
+      last_seen     TEXT NOT NULL,
+      gone_at       TEXT,
+      votes         INTEGER,
+      score         INTEGER,
+      position      INTEGER,
+      reported_rank INTEGER,
+      PRIMARY KEY (list_id, book_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_list_books_active_book
+      ON list_books(book_id) WHERE gone_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_list_books_votes_by_book
+      ON list_books(book_id, votes) WHERE gone_at IS NULL AND votes IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_list_books_score_by_book
+      ON list_books(book_id, score) WHERE gone_at IS NULL AND score IS NOT NULL;
 
     -- Per-list header metadata, read from the right-hand sidebar on page 1 of
     -- EVERY list read (partial crawls included), unlike list_scrapes which only
     -- gets a row when a crawl completes. Counts track the latest read; the
-    -- creation date and creator are immutable and only fill in.
+    -- creation date and creator are immutable and only fill in. last_seen is
+    -- every observation; last_changed/num_changed only move when one of the
+    -- tracked metadata values (books, voters, likes, created, creator) differs.
+    -- Operational flags (meta_missing/is_static) and the first observation do
+    -- not count.
     CREATE TABLE IF NOT EXISTS list_meta (
       list_id      TEXT PRIMARY KEY,
       num_books    INTEGER,
@@ -677,6 +730,10 @@ function initSchema(db: Database.Database) {
       -- 1 when the page states "This is a static list." (Goodreads marks some
       -- lists as static; these often have no voter/like sidebar metadata).
       is_static    INTEGER NOT NULL DEFAULT 0,
+      -- Change ledger for the report-facing header fields only. Seeded to 0/NULL
+      -- on first sight; bumped only when books/voters/likes/created/creator change.
+      num_changed  INTEGER NOT NULL DEFAULT 0,
+      last_changed TEXT,
       first_seen   TEXT NOT NULL,
       last_seen    TEXT NOT NULL
     );
@@ -800,6 +857,9 @@ function initSchema(db: Database.Database) {
       shard_id            INTEGER PRIMARY KEY,
       url                 TEXT NOT NULL,
       index_lastmod       TEXT,
+      -- DATE(index_lastmod): which sitemap generation this shard belongs to.
+      -- Derived from the index, never from pass_completed_at.
+      snapshot_date       TEXT,
       etag                TEXT,
       last_modified       TEXT,
       sha256              TEXT,
@@ -829,6 +889,57 @@ function initSchema(db: Database.Database) {
       status              TEXT NOT NULL DEFAULT 'pending',
       error               TEXT
     );
+
+    -- One row per sitemap generation, keyed by DATE(index_lastmod). A snapshot
+    -- is complete only once every shard discovered for that date is done.
+    CREATE TABLE IF NOT EXISTS list_sitemap_snapshots (
+      snapshot_date TEXT PRIMARY KEY,
+      shard_count   INTEGER NOT NULL,
+      entries       INTEGER,
+      first_seen_at TEXT NOT NULL,
+      completed_at  TEXT,
+      status        TEXT NOT NULL DEFAULT 'in_progress'
+    );
+
+    -- Per-list sitemap membership. Exported (unlike the operational check
+    -- ledgers) so a sanitized restore can still produce the gap report.
+    CREATE TABLE IF NOT EXISTS list_sitemap_lists (
+      list_id              TEXT PRIMARY KEY,
+      first_sitemap_date   TEXT NOT NULL,
+      last_sitemap_date    TEXT NOT NULL,
+      last_sitemap_lastmod TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_list_sitemap_lists_last_date
+      ON list_sitemap_lists(last_sitemap_date);
+
+    -- Latest check outcome per list: drives the checker queue and the
+    -- report's Last verified column.
+    CREATE TABLE IF NOT EXISTS list_checks (
+      list_id          TEXT PRIMARY KEY,
+      checked_at       TEXT NOT NULL,
+      source           TEXT NOT NULL,
+      outcome          TEXT NOT NULL,
+      http_status      INTEGER,
+      error            TEXT,
+      last_verified_at TEXT
+    );
+
+    -- Append-only outcomes so the report can count failures in a trailing
+    -- window exactly. Writes are paced (1-3 s apart), so volume stays small.
+    CREATE TABLE IF NOT EXISTS list_check_events (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      list_id     TEXT NOT NULL,
+      checked_at  TEXT NOT NULL,
+      source      TEXT NOT NULL,
+      outcome     TEXT NOT NULL,
+      http_status INTEGER,
+      error       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_list_check_events_list_time
+      ON list_check_events(list_id, checked_at);
+    -- Makes an event replay idempotent after a lock-retry or aborted run.
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_list_check_events_dedupe
+      ON list_check_events(list_id, checked_at, source);
 
   `);
 
@@ -899,6 +1010,12 @@ function initSchema(db: Database.Database) {
   if (!listScrapeCols.some((c: any) => c.name === 'num_scraped')) {
     db.exec('ALTER TABLE list_scrapes ADD COLUMN num_scraped INTEGER');
   }
+  if (!listScrapeCols.some((c: any) => c.name === 'last_reconciled_at')) {
+    db.exec('ALTER TABLE list_scrapes ADD COLUMN last_reconciled_at TEXT');
+  }
+  if (!listScrapeCols.some((c: any) => c.name === 'reachable_capped')) {
+    db.exec('ALTER TABLE list_scrapes ADD COLUMN reachable_capped INTEGER NOT NULL DEFAULT 0');
+  }
   const listMetaCols = db.prepare('PRAGMA table_info(list_meta)').all() as any[];
   if (!listMetaCols.some((c: any) => c.name === 'created_at_raw')) {
     db.exec('ALTER TABLE list_meta ADD COLUMN created_at_raw TEXT');
@@ -908,6 +1025,40 @@ function initSchema(db: Database.Database) {
   }
   if (!listMetaCols.some((c: any) => c.name === 'is_static')) {
     db.exec('ALTER TABLE list_meta ADD COLUMN is_static INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!listMetaCols.some((c: any) => c.name === 'num_changed')) {
+    db.exec('ALTER TABLE list_meta ADD COLUMN num_changed INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!listMetaCols.some((c: any) => c.name === 'last_changed')) {
+    db.exec('ALTER TABLE list_meta ADD COLUMN last_changed TEXT');
+  }
+  const listSitemapFileCols = db.prepare('PRAGMA table_info(list_sitemap_files)').all() as any[];
+  if (!listSitemapFileCols.some((c: any) => c.name === 'snapshot_date')) {
+    db.exec('ALTER TABLE list_sitemap_files ADD COLUMN snapshot_date TEXT');
+    db.exec(`
+      UPDATE list_sitemap_files
+      SET snapshot_date = substr(index_lastmod, 1, 10)
+      WHERE index_lastmod IS NOT NULL
+    `);
+  }
+  // One-time seed of the snapshot ledger from shard rows that predate it.
+  const snapshotCount = (db.prepare('SELECT COUNT(*) AS c FROM list_sitemap_snapshots').get() as any).c;
+  if (snapshotCount === 0) {
+    db.exec(`
+      INSERT INTO list_sitemap_snapshots
+        (snapshot_date, shard_count, entries, first_seen_at, completed_at, status)
+      SELECT snapshot_date,
+             COUNT(*),
+             SUM(entries),
+             MIN(COALESCE(pass_started_at, fetched_at, parsed_at, datetime('now'))),
+             CASE WHEN SUM(CASE WHEN status != 'done' THEN 1 ELSE 0 END) = 0
+                  THEN MAX(pass_completed_at) ELSE NULL END,
+             CASE WHEN SUM(CASE WHEN status != 'done' THEN 1 ELSE 0 END) = 0
+                  THEN 'done' ELSE 'in_progress' END
+      FROM list_sitemap_files
+      WHERE snapshot_date IS NOT NULL
+      GROUP BY snapshot_date
+    `);
   }
   if (!listScrapeCols.some((c: any) => c.name === 'num_books_scraped')) {
     // num_scraped briefly meant "books in the last crawl". Move those values to

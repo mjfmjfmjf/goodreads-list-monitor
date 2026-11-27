@@ -15,6 +15,7 @@ import {
   parseListSitemapIndex,
   parseListSitemapShard,
   selectListSitemapShards,
+  snapshotDateOf,
   type ClassifiedListEntry,
   type ListSitemapEntry,
   type ListSitemapShard,
@@ -26,8 +27,11 @@ import {
   getListSitemapFile,
   markListSitemapFileError,
   resumeListSitemapPass,
+  syncSnapshotFromShards,
+  upsertListSitemapMembership,
   type ListSitemapFileRow,
 } from './listSitemapStore.ts';
+import { recordListCheck } from './listChecks.ts';
 
 export interface ListSitemapMonitorOptions {
   dryRun?: boolean;
@@ -406,10 +410,12 @@ export async function runListSitemapMonitor(
 
     totals.shards++;
 
+    const snapshotDate = snapshotDateOf(shard.indexLastmod);
     const passInput = {
       shardId: shard.shardId,
       url: shard.url,
       indexLastmod: shard.indexLastmod,
+      snapshotDate,
       etag: response.etag ?? undefined,
       lastModified: response.lastModified ?? undefined,
       sha256,
@@ -426,6 +432,17 @@ export async function runListSitemapMonitor(
     };
     if (resuming) resumeListSitemapPass(passInput);
     else beginListSitemapPass(passInput);
+
+    // Seed the per-list sitemap ledger from every entry in the shard, including
+    // the 99.9% classified "unchanged" — membership is independent of whether
+    // this pass actually re-crawled the list. Batched statements only.
+    if (snapshotDate) {
+      upsertListSitemapMembership(
+        parsed.entries.map((entry) => ({ id: entry.id, lastmod: entry.lastmod })),
+        snapshotDate,
+      );
+      syncSnapshotFromShards(snapshotDate);
+    }
 
     let stoppedForConnectivity = false;
     let stoppedForBudget = false;
@@ -458,6 +475,10 @@ export async function runListSitemapMonitor(
           }
           counters.failed++;
           const message = errorMessage(error);
+          recordListCheck({
+            listId: entry.id, source: 'list_sitemap_monitor', outcome: 'error',
+            checkedAt: nowIso(), error: message,
+          });
           logger.write({ runId, event: 'failure', shard: shard.shardId, list: entry.id, message });
           console.log(chalk.red(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — failed: ${message}`));
           advanceListSitemapCursor({
@@ -471,9 +492,16 @@ export async function runListSitemapMonitor(
           continue;
         }
 
-        if (result.completed) {
+        // A Goodreads 100-page cap is a full read of the reachable span: it
+        // reconciles list_books and counts as scraped, but it is not a full
+        // list_scrapes increment. scrapeListBooksDetailed already stamped the
+        // reconciliation ledger directly in that case.
+        if (result.completed || (result.reconcileEligible && result.completionReason === 'site-cap')) {
           const outcome = await syncBooksToCache(result.books, bookCache);
-          upsertListScrape(entry.id, label, nowIso(), result.books.length);
+          if (result.completed) upsertListScrape(entry.id, label, nowIso(), result.books.length);
+          recordListCheck({
+            listId: entry.id, source: 'list_sitemap_monitor', outcome: 'ok', checkedAt: nowIso(),
+          });
           counters.scraped++;
           totals.booksInserted += outcome.inserted;
           totals.booksEnriched += outcome.updated;
@@ -483,32 +511,47 @@ export async function runListSitemapMonitor(
             shard: shard.shardId,
             list: entry.id,
             status: entry.status,
+            completionReason: result.completionReason,
             pages: result.pagesRead,
             books: result.books.length,
             booksInserted: outcome.inserted,
             booksEnriched: outcome.updated,
           });
           console.log(
-            chalk.green(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — ${entry.status} → scraped ${result.books.length} books`),
+            chalk.green(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — ${entry.status} → scraped ${result.books.length} books${result.completionReason === 'site-cap' ? ' (reachable span only)' : ''}`),
           );
         } else if (result.lastStatus === 404 || result.lastStatus === 410) {
           upsertListScrape(entry.id, label, nowIso(), 0);
+          recordListCheck({
+            listId: entry.id, source: 'list_sitemap_monitor', outcome: 'gone',
+            checkedAt: nowIso(), httpStatus: result.lastStatus,
+          });
           counters.goneIds++;
           logger.write({ runId, event: 'gone', shard: shard.shardId, list: entry.id, httpStatus: result.lastStatus });
           console.log(chalk.yellow(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — gone (HTTP ${result.lastStatus})`));
         } else if (
-          listMaxPages !== Infinity
+          result.completionReason === 'user-cap'
           && !result.error
           && result.lastStatus !== undefined
           && result.lastStatus >= 200
           && result.lastStatus < 300
         ) {
           counters.cappedIds++;
+          recordListCheck({
+            listId: entry.id, source: 'list_sitemap_monitor', outcome: 'capped',
+            checkedAt: nowIso(), httpStatus: result.lastStatus,
+          });
           logger.write({ runId, event: 'capped', shard: shard.shardId, list: entry.id, pages: result.pagesRead });
           console.log(chalk.gray(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — capped at ${result.pagesRead} pages (not marked)`));
         } else {
           counters.failed++;
           const message = result.error ? errorMessage(result.error) : `incomplete (HTTP ${result.lastStatus ?? '-'})`;
+          const throttled = result.lastStatus === 202 || result.lastStatus === 403 || result.lastStatus === 429;
+          recordListCheck({
+            listId: entry.id, source: 'list_sitemap_monitor',
+            outcome: throttled ? 'throttled' : 'error',
+            checkedAt: nowIso(), httpStatus: result.lastStatus, error: message,
+          });
           logger.write({ runId, event: 'failure', shard: shard.shardId, list: entry.id, message });
           console.log(chalk.red(`   [${idx + 1}/${classified.length}] ${label} (${entry.id}) — failed: ${message}`));
         }
@@ -549,6 +592,7 @@ export async function runListSitemapMonitor(
     }
 
     completeListSitemapPass(shard.shardId, nowIso());
+    if (snapshotDate) syncSnapshotFromShards(snapshotDate);
     logger.write({
       runId,
       event: 'pass-done',

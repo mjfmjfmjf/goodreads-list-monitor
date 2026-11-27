@@ -42,6 +42,7 @@ export const REPORTED_TABLES = [
   'list_tag_walk_history',
   'list_tag_walks',
   'list_meta',
+  'list_sitemap_lists',
 ] as const;
 
 // Secrets (config holds live cookies), operational scrape ledgers, and
@@ -57,6 +58,12 @@ export const IGNORED_TABLES = [
   'author_sitemap_files',
   'author_sitemap_candidates',
   'list_sitemap_files',
+  'list_sitemap_snapshots',
+  'list_checks',
+  'list_check_events',
+  // Membership ledger is surfaced by the static list-books reports, not by
+  // this DB field-coverage command.
+  'list_books',
 ] as const;
 
 export function computeFieldStats(
@@ -791,6 +798,12 @@ export async function runFieldCoverage(): Promise<void> {
         AVG(num_likes) AS num_likes_avg, COUNT(DISTINCT num_likes) AS num_likes_distinct,
         COUNT(meta_missing) AS meta_missing, COUNT(DISTINCT meta_missing) AS meta_missing_distinct,
         COUNT(is_static) AS is_static, COUNT(DISTINCT is_static) AS is_static_distinct,
+        COUNT(num_changed) AS num_changed,
+        MIN(num_changed) AS num_changed_min, MAX(num_changed) AS num_changed_max,
+        AVG(num_changed) AS num_changed_avg, COUNT(DISTINCT num_changed) AS num_changed_distinct,
+        COUNT(last_changed) AS last_changed,
+        MIN(last_changed) AS last_changed_min, MAX(last_changed) AS last_changed_max,
+        COUNT(DISTINCT last_changed) AS last_changed_distinct,
         COUNT(first_seen) AS first_seen,
         MIN(first_seen) AS first_seen_min, MAX(first_seen) AS first_seen_max,
         COUNT(DISTINCT first_seen) AS first_seen_distinct,
@@ -822,9 +835,46 @@ export async function runFieldCoverage(): Promise<void> {
       console.log('  ' + formatCoverageLine(metaStat('num_likes', { range: true, avg: true })));
       console.log('  ' + formatCoverageLine(metaStat('meta_missing')));
       console.log('  ' + formatCoverageLine(metaStat('is_static')));
+      console.log('  ' + formatCoverageLine(metaStat('num_changed', { range: true, avg: true })));
+      console.log('  ' + formatCoverageLine(metaStat('last_changed', { range: true })));
       console.log('  ' + formatCoverageLine(metaStat('first_seen', { range: true })));
       console.log('  ' + formatCoverageLine(metaStat('last_seen', { range: true })));
     }
+  }
+
+  // Per-list sitemap membership is the report-facing half of the sitemap-gap
+  // feature (and travels in the sanitized export); the snapshot/check tables
+  // are operational and deliberately not displayed.
+  progress('list_sitemap_lists…');
+  const siteListTotals = hasTable('list_sitemap_lists')
+    ? (db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      MIN(first_sitemap_date) AS first_min,
+      MAX(first_sitemap_date) AS first_max,
+      MIN(last_sitemap_date) AS last_min,
+      MAX(last_sitemap_date) AS last_max,
+      COUNT(last_sitemap_lastmod) AS lastmod,
+      MIN(last_sitemap_lastmod) AS lastmod_min,
+      MAX(last_sitemap_lastmod) AS lastmod_max
+    FROM list_sitemap_lists
+  `).get() as any)
+    : null;
+
+  if (siteListTotals && Number(siteListTotals.total) > 0) {
+    const siteTotal = Number(siteListTotals.total);
+    console.log(chalk.cyan.bold(`\n🗺️  List sitemap membership (list_sitemap_lists):`));
+    console.log(chalk.gray('----------------------------------------------------------------------'));
+    console.log(chalk.gray(`  sitemap lists      : ${chalk.yellow(siteTotal.toLocaleString().padStart(7))}`));
+    console.log(chalk.gray(`  first sitemap span : ${chalk.yellow(String(siteListTotals.first_min ?? '—').slice(0, 10))} → ${chalk.yellow(String(siteListTotals.first_max ?? '—').slice(0, 10))}`));
+    console.log(chalk.gray(`  last sitemap span  : ${chalk.yellow(String(siteListTotals.last_min ?? '—').slice(0, 10))} → ${chalk.yellow(String(siteListTotals.last_max ?? '—').slice(0, 10))}`));
+    console.log('  ' + formatCoverageLine({
+      field: 'last_sitemap_lastmod',
+      populated: Number(siteListTotals.lastmod) || 0,
+      total: siteTotal,
+      min: siteListTotals.lastmod_min ?? undefined,
+      max: siteListTotals.lastmod_max ?? undefined,
+    }));
   }
 
   // Monitored lists: discovery provenance + per-list book ledger state.

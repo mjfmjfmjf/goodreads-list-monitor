@@ -1,7 +1,7 @@
 import fs from 'fs-extra';
 import path from 'path';
 import { parseSeriesPos } from './seriesPos.ts';
-import { getDb, refreshWorkRep, TAG_PAGE_ESTIMATE_BACKFILL_SQL } from './db.ts';
+import { cachedPrepare, getDb, refreshWorkRep, TAG_PAGE_ESTIMATE_BACKFILL_SQL } from './db.ts';
 
 export interface ListState {
   title: string;
@@ -749,7 +749,9 @@ export function loadListScrape(listId: string): ListScrapeRow | undefined {
 // it was created and by whom, and how many likes it has. This is read on page 1
 // of EVERY list read (partial crawls included), so unlike list_scrapes it is not
 // a "completed crawl" ledger. Counts track the latest read; the creation date
-// and creator are immutable and only ever fill in.
+// and creator are immutable and only ever fill in. last_seen advances on every
+// accepted read; last_changed/num_changed advance only when a tracked header
+// value (books, voters, likes, created, creator) actually differs.
 
 export interface ListMeta {
   numBooks?: number;
@@ -772,7 +774,20 @@ export interface ListMetaRow extends ListMeta {
   listId: string;
   firstSeen: string;
   lastSeen: string;
+  lastChanged: string | null;
+  numChanged: number;
 }
+
+// Only report-facing header values count as a change. meta_missing/is_static
+// are operational flags (dead page, static list), and first_seen/last_seen are
+// observation times; none of them bump num_changed.
+const LIST_META_VALUE_CHANGED_SQL = `(COALESCE(@numBooks, num_books) IS NOT num_books
+  OR COALESCE(@numVoters, num_voters) IS NOT num_voters
+  OR COALESCE(@numLikes, num_likes) IS NOT num_likes
+  OR COALESCE(created_at, @createdAt) IS NOT created_at
+  OR COALESCE(created_at_raw, @createdAtRaw) IS NOT created_at_raw
+  OR COALESCE(creator_id, @creatorId) IS NOT creator_id
+  OR COALESCE(creator_name, @creatorName) IS NOT creator_name)`;
 
 export function upsertListMeta(listId: string, meta: ListMeta, now = new Date().toISOString()): void {
   const hasAny = meta.numBooks != null || meta.numVoters != null || meta.createdAt != null ||
@@ -783,19 +798,21 @@ export function upsertListMeta(listId: string, meta: ListMeta, now = new Date().
   const metaMissing = meta.metaMissing ? 1 : 0;
   const isStatic = meta.isStatic ? 1 : 0;
   getDb().prepare(`
-    INSERT INTO list_meta (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, meta_missing, is_static, first_seen, last_seen)
-    VALUES (@listId, @numBooks, @numVoters, @createdAt, @createdAtRaw, @creatorId, @creatorName, @numLikes, @metaMissing, @isStatic, @now, @now)
+    INSERT INTO list_meta (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, meta_missing, is_static, num_changed, last_changed, first_seen, last_seen)
+    VALUES (@listId, @numBooks, @numVoters, @createdAt, @createdAtRaw, @creatorId, @creatorName, @numLikes, @metaMissing, @isStatic, 0, NULL, @now, @now)
     ON CONFLICT(list_id) DO UPDATE SET
-      num_books = COALESCE(excluded.num_books, list_meta.num_books),
-      num_voters = COALESCE(excluded.num_voters, list_meta.num_voters),
-      created_at = COALESCE(list_meta.created_at, excluded.created_at),
-      created_at_raw = COALESCE(list_meta.created_at_raw, excluded.created_at_raw),
-      creator_id = COALESCE(list_meta.creator_id, excluded.creator_id),
-      creator_name = COALESCE(list_meta.creator_name, excluded.creator_name),
-      num_likes = COALESCE(excluded.num_likes, list_meta.num_likes),
-      meta_missing = CASE WHEN excluded.meta_missing = 1 THEN 1 ELSE list_meta.meta_missing END,
-      is_static = CASE WHEN excluded.is_static = 1 THEN 1 ELSE list_meta.is_static END,
-      last_seen = excluded.last_seen
+      num_books = COALESCE(@numBooks, num_books),
+      num_voters = COALESCE(@numVoters, num_voters),
+      created_at = COALESCE(created_at, @createdAt),
+      created_at_raw = COALESCE(created_at_raw, @createdAtRaw),
+      creator_id = COALESCE(creator_id, @creatorId),
+      creator_name = COALESCE(creator_name, @creatorName),
+      num_likes = COALESCE(@numLikes, num_likes),
+      meta_missing = CASE WHEN @metaMissing = 1 THEN 1 ELSE meta_missing END,
+      is_static = CASE WHEN @isStatic = 1 THEN 1 ELSE is_static END,
+      num_changed = COALESCE(num_changed, 0) + CASE WHEN ${LIST_META_VALUE_CHANGED_SQL} THEN 1 ELSE 0 END,
+      last_changed = CASE WHEN ${LIST_META_VALUE_CHANGED_SQL} THEN @now ELSE last_changed END,
+      last_seen = @now
   `).run({
     listId,
     numBooks: meta.numBooks ?? null,
@@ -827,6 +844,8 @@ export function loadListMeta(listId: string): ListMetaRow | undefined {
     isStatic: !!row.is_static,
     firstSeen: row.first_seen,
     lastSeen: row.last_seen,
+    lastChanged: row.last_changed ?? null,
+    numChanged: Number(row.num_changed ?? 0),
   };
 }
 
@@ -1136,7 +1155,8 @@ export function loadAuthorCache(): AuthorCache {
 }
 
 export function getAuthorById(id: string): AuthorCacheEntry | undefined {
-  const row = getDb().prepare('SELECT * FROM authors WHERE id = ?').get(id) as any;
+  const db = getDb();
+  const row = cachedPrepare(db, 'SELECT * FROM authors WHERE id = ?').get(id) as any;
   return row ? rowToAuthor(row) : undefined;
 }
 
@@ -1486,6 +1506,26 @@ export function loadXrefTagMap(): Map<string, string> {
   return map;
 }
 
+const SYNC_AUTHOR_UPSERT_SQL = `
+  INSERT INTO authors (id, name, slug, last_seen, first_seen, average_rating, num_ratings, num_reviews, num_shelves, source)
+  VALUES (@id, @name, @slug, @lastSeen, @lastSeen, NULL, 0, 0, 0, @source)
+  ON CONFLICT(id) DO UPDATE SET
+    name=COALESCE(authors.name, excluded.name), slug=excluded.slug, last_seen=excluded.last_seen,
+    first_seen=COALESCE(authors.first_seen, excluded.first_seen),
+    source=CASE
+      WHEN authors.source IS NULL OR authors.source = '' OR authors.source = 'unknown'
+      THEN COALESCE(excluded.source, authors.source)
+      ELSE authors.source
+    END
+`;
+const SYNC_AUTHOR_SLUG_UPSERT_SQL = `
+  INSERT INTO author_slugs (author_id, slug, name, first_seen, last_seen)
+  VALUES (@id, @slug, @name, @ts, @ts)
+  ON CONFLICT(author_id, slug) DO UPDATE SET
+    last_seen=excluded.last_seen,
+    name=COALESCE(excluded.name, name)
+`;
+
 // Mint/refresh authors seen on a scraped page. `source` records WHERE an author
 // id was first discovered (e.g. list_walk, tag_shelf, monitor); it is set on
 // insert and only fills a blank/unknown existing source — never overwrites real
@@ -1494,25 +1534,8 @@ export function syncAuthorsToCache(books: any[], authorCache: AuthorCache, sourc
   const db = getDb();
   let added = 0;
 
-  const upsert = db.prepare(`
-    INSERT INTO authors (id, name, slug, last_seen, first_seen, average_rating, num_ratings, num_reviews, num_shelves, source)
-    VALUES (@id, @name, @slug, @lastSeen, @lastSeen, NULL, 0, 0, 0, @source)
-    ON CONFLICT(id) DO UPDATE SET
-      name=COALESCE(authors.name, excluded.name), slug=excluded.slug, last_seen=excluded.last_seen,
-      first_seen=COALESCE(authors.first_seen, excluded.first_seen),
-      source=CASE
-        WHEN authors.source IS NULL OR authors.source = '' OR authors.source = 'unknown'
-        THEN COALESCE(excluded.source, authors.source)
-        ELSE authors.source
-      END
-  `);
-  const upsertSlug = db.prepare(`
-    INSERT INTO author_slugs (author_id, slug, name, first_seen, last_seen)
-    VALUES (@id, @slug, @name, @ts, @ts)
-    ON CONFLICT(author_id, slug) DO UPDATE SET
-      last_seen=excluded.last_seen,
-      name=COALESCE(excluded.name, name)
-  `);
+  const upsert = cachedPrepare(db, SYNC_AUTHOR_UPSERT_SQL);
+  const upsertSlug = cachedPrepare(db, SYNC_AUTHOR_SLUG_UPSERT_SQL);
 
   for (const book of books) {
     if (book.author && book.author !== 'Unknown Author' && book.authorSlug) {
@@ -1620,6 +1643,6 @@ export function saveState(state: State): void {
 
 export function loadConfig(): Config {
   const db = getDb();
-  const row = db.prepare("SELECT value FROM config WHERE key = 'cookie'").get() as any;
+  const row = cachedPrepare(db, "SELECT value FROM config WHERE key = 'cookie'").get() as any;
   return row ? { cookie: row.value } : {};
 }

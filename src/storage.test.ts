@@ -59,7 +59,9 @@ import {
   loadWalkedTagNames,
   countListTagWalks,
   loadWalkTagStats,
-  mergeBooksFromAuthorPage
+  mergeBooksFromAuthorPage,
+  upsertListMeta,
+  loadListMeta
 } from './storage.ts';
 import type { AuthorCacheEntry, CachedBook } from './storage.ts';
 
@@ -1182,6 +1184,98 @@ describe('list_tags', () => {
 
   it('returns an empty list for a list whose tags were never seen', () => {
     expect(loadListTags('424242')).toEqual([]);
+  });
+});
+
+describe('list_meta change tracking', () => {
+  const ids = ['lm-seed', 'lm-same', 'lm-change', 'lm-fill', 'lm-flag', 'lm-empty'];
+  beforeEach(() => {
+    getDb()
+      .prepare(`DELETE FROM list_meta WHERE list_id IN (${ids.map(() => '?').join(',')})`)
+      .run(...ids);
+  });
+
+  it('seeds the first observation without counting it as a change', () => {
+    upsertListMeta('lm-seed', {
+      numBooks: 100, numVoters: 10, numLikes: 5,
+      createdAt: '2013-05-01', createdAtRaw: 'May 1st, 2013',
+      creatorId: '42', creatorName: 'Jane Doe',
+    }, '2026-11-01T00:00:00Z');
+
+    const row = loadListMeta('lm-seed')!;
+    expect(row.numChanged).toBe(0);
+    expect(row.lastChanged).toBeNull();
+    expect(row.firstSeen).toBe('2026-11-01T00:00:00Z');
+    expect(row.lastSeen).toBe('2026-11-01T00:00:00Z');
+  });
+
+  it('advances last_seen on an identical read without counting a change', () => {
+    const meta = { numBooks: 100, numVoters: 10, numLikes: 5, creatorId: '42' };
+    upsertListMeta('lm-same', meta, '2026-11-01T00:00:00Z');
+    upsertListMeta('lm-same', meta, '2026-11-02T00:00:00Z');
+
+    const row = loadListMeta('lm-same')!;
+    expect(row.lastSeen).toBe('2026-11-02T00:00:00Z');
+    expect(row.numChanged).toBe(0);
+    expect(row.lastChanged).toBeNull();
+  });
+
+  it('increments once per changed tracked value and stamps last_changed', () => {
+    upsertListMeta('lm-change', { numBooks: 100, numVoters: 10, numLikes: 5 }, '2026-11-01T00:00:00Z');
+    upsertListMeta('lm-change', { numBooks: 101, numVoters: 10, numLikes: 5 }, '2026-11-02T00:00:00Z');
+    upsertListMeta('lm-change', { numBooks: 101, numVoters: 11, numLikes: 5 }, '2026-11-03T00:00:00Z');
+    upsertListMeta('lm-change', { numBooks: 101, numVoters: 11, numLikes: 6 }, '2026-11-04T00:00:00Z');
+
+    const row = loadListMeta('lm-change')!;
+    expect(row.numChanged).toBe(3);
+    expect(row.lastChanged).toBe('2026-11-04T00:00:00Z');
+    expect(row.numBooks).toBe(101);
+    expect(row.numVoters).toBe(11);
+    expect(row.numLikes).toBe(6);
+    expect(row.lastSeen).toBe('2026-11-04T00:00:00Z');
+  });
+
+  it('counts a newly filled blank but ignores conflicting immutable fields', () => {
+    upsertListMeta('lm-fill', {
+      numBooks: 100, createdAt: '2013-05-01', createdAtRaw: 'May 1st, 2013',
+      creatorId: '42', creatorName: 'Jane Doe',
+    }, '2026-11-01T00:00:00Z');
+    upsertListMeta('lm-fill', {
+      numBooks: 100, numVoters: 10, createdAt: '2013-05-01', creatorId: '42',
+    }, '2026-11-02T00:00:00Z');
+    upsertListMeta('lm-fill', {
+      numBooks: 100, numVoters: 10,
+      createdAt: '2020-01-01', createdAtRaw: 'January 1st, 2020',
+      creatorId: '99', creatorName: 'Wrong Name',
+    }, '2026-11-03T00:00:00Z');
+
+    const row = loadListMeta('lm-fill')!;
+    expect(row.numChanged).toBe(1);
+    expect(row.lastChanged).toBe('2026-11-02T00:00:00Z');
+    expect(row.numVoters).toBe(10);
+    expect(row.createdAt).toBe('2013-05-01');
+    expect(row.createdAtRaw).toBe('May 1st, 2013');
+    expect(row.creatorId).toBe('42');
+    expect(row.creatorName).toBe('Jane Doe');
+  });
+
+  it('does not count operational flag transitions', () => {
+    upsertListMeta('lm-flag', { numBooks: 100 }, '2026-11-01T00:00:00Z');
+    upsertListMeta('lm-flag', {
+      numBooks: 100, metaMissing: true, isStatic: true,
+    }, '2026-11-02T00:00:00Z');
+
+    const row = loadListMeta('lm-flag')!;
+    expect(row.metaMissing).toBe(true);
+    expect(row.isStatic).toBe(true);
+    expect(row.lastSeen).toBe('2026-11-02T00:00:00Z');
+    expect(row.numChanged).toBe(0);
+    expect(row.lastChanged).toBeNull();
+  });
+
+  it('does not mint a row for a completely unparseable read', () => {
+    upsertListMeta('lm-empty', {}, '2026-11-01T00:00:00Z');
+    expect(loadListMeta('lm-empty')).toBeUndefined();
   });
 });
 

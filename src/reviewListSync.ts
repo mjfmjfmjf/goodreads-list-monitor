@@ -185,24 +185,26 @@ export function rowToEntry(row: ReviewListRow): LibraryEntry {
   };
 }
 
-// Which of the rows represent reads the cached export doesn't already know about.
-// A row is "known" when the library already contains that book id on the read
-// shelf. A book that was on to-read and has since been finished counts as new.
+// Which rows are new *or changed* since the cached export. Identity is
+// (book id, Date Read): Goodreads keeps the id when a reader re-reads a book
+// and edits its Date Read, so an id-only comparison silently drops those rows.
+// A book that was on to-read/currently-reading and has since been finished
+// also counts as fresh.
 export function newEntriesSinceExport(
   rows: ReviewListRow[],
   library: LibraryExport,
   year: string,
   seenIds: Set<string>
 ): LibraryEntry[] {
-  const knownReadIds = new Set(
-    library.entries.filter(e => e.shelf === 'read').map(e => e.id)
+  const knownReadKeys = new Set(
+    library.entries.filter(e => e.shelf === 'read').map(e => `${e.id}|${e.dateRead}`)
   );
   const entries: LibraryEntry[] = [];
   for (const row of rows) {
     if (seenIds.has(row.bookId)) continue;
     seenIds.add(row.bookId);
-    if (knownReadIds.has(row.bookId)) continue;
-    if (!row.dateRead.startsWith(year)) continue;
+    if (knownReadKeys.has(`${row.bookId}|${row.dateRead}`)) continue;
+    if (!row.dateRead.startsWith(`${year}/`)) continue;
     entries.push(rowToEntry(row));
   }
   return entries;

@@ -317,7 +317,7 @@ describe('rowToEntry', () => {
 });
 
 describe('newEntriesSinceExport', () => {
-  it('returns reads after the last export and ignores already-known ones', () => {
+  it('returns new reads and re-reads whose Date Read changed', () => {
     const lib = library([
       { id: '820075', title: 'Frog Prince', author: 'Jon Scieszka', shelf: 'read', dateRead: '2026/03/01', hasReview: false, review: '', published: '', myRating: '', pages: '', publisher: '', bookshelves: '' },
       { id: '900000', title: 'Old Book', author: 'A', shelf: 'to-read', dateRead: '', hasReview: false, review: '', published: '', myRating: '', pages: '', publisher: '', bookshelves: '' }
@@ -329,10 +329,18 @@ describe('newEntriesSinceExport', () => {
     const seen = new Set<string>();
     const fresh = newEntriesSinceExport(rows, lib, '2026', seen);
 
-    // 820075 already read → skipped. 700001 is new → returned. 900000 (to-read) isn't on the page.
-    expect(fresh.map(e => e.id)).toEqual(['700001']);
+    // 820075 was re-read (cached 2026/03/01, live 2026/08/31) → returned.
+    // 700001 is new → returned. 900000 (to-read) isn't on the page.
+    expect(fresh.map(e => e.id)).toEqual(['820075', '700001']);
     expect(seen.has('700001')).toBe(true);
     expect(seen.has('820075')).toBe(true);
+  });
+  it('ignores a read whose id and Date Read already match the cache', () => {
+    const lib = library([
+      { id: '820075', title: 'Frog Prince', author: 'Jon Scieszka', shelf: 'read', dateRead: '2026/08/31', hasReview: false, review: '', published: '', myRating: '', pages: '', publisher: '', bookshelves: '' }
+    ]);
+    const rows = parseReviewListPage(`<table><tbody>${rowHtml()}</tbody></table>`);
+    expect(newEntriesSinceExport(rows, lib, '2026', new Set())).toHaveLength(0);
   });
   it('counts a to-read book that has now been finished as new', () => {
     const lib = library([

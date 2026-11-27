@@ -29,6 +29,16 @@ export interface ListSitemapShard {
   indexLastmod?: string;
 }
 
+// A sitemap generation is identified by the DATE portion of the index's
+// lastmod, never by when our pass happened to finish (shards drift across days).
+export function snapshotDateOf(indexLastmod: string | undefined): string | undefined {
+  if (!indexLastmod) return undefined;
+  const match = indexLastmod.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (match) return match[1];
+  const parsed = Date.parse(indexLastmod);
+  return Number.isNaN(parsed) ? undefined : new Date(parsed).toISOString().slice(0, 10);
+}
+
 export interface ListSitemapEntry {
   id: string;
   slug: string;

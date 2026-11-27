@@ -147,6 +147,9 @@ describe('runListMetaBackfill', () => {
     expect(row.created_at_raw).toBe('May 1st, 2013');
     expect(row.creator_id).toBe('42');
     expect(row.creator_name).toBe('Jane Doe');
+    expect(row.num_changed).toBe(0);
+    expect(row.last_changed).toBeNull();
+    expect(row.last_seen).not.toBeNull();
 
     const tags = getDb()
       .prepare('SELECT tag_name, from_sidebar FROM list_tags WHERE list_id = ? ORDER BY tag_name')

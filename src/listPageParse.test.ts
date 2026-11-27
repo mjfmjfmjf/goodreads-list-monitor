@@ -21,6 +21,20 @@ const ROW = (pos: number, id: number, title: string) => `
   </td>
 </tr>`;
 
+// Mirrors the real grey "score: N, and M people voted" line under the author.
+// `rank` is the displayed competition rank; `position` comes from parse order.
+const METRIC_ROW = (rank: number, id: number, title: string, score: string, voteText: string) => `
+<tr itemscope="" itemtype="http://schema.org/Book">
+  <td valign="top" class="number">${rank}</td>
+  <td><div id="${id}" class="u-anchorTarget"></div></td>
+  <td>
+    <a class="bookTitle" itemprop="url" href="/book/show/${id}.Some_Title">
+      <span itemprop="name" role="heading" aria-level="4">${title}</span>
+    </a>
+    <div class="greyText smallText uitext">score: ${score}, and ${voteText}</div>
+  </td>
+</tr>`;
+
 const CHAIN_LINK = (id: number, label: string) =>
   `<a href="https://www.goodreads.com/list/show/${id}" rel="nofollow noopener">${label}</a>`;
 
@@ -62,9 +76,32 @@ describe('parseListPage', () => {
     const rows = ROW(1, 21787, 'The Princess Bride') + ROW(2, 24280, 'Les Mis\u00e9rables');
     const html = pageHtml({ rows });
     expect(parseListBooks(html)).toEqual([
-      { position: 1, bookId: '21787', title: 'The Princess Bride' },
-      { position: 2, bookId: '24280', title: 'Les Mis\u00e9rables' },
+      { position: 1, bookId: '21787', title: 'The Princess Bride', votes: undefined, score: undefined, reportedRank: 1 },
+      { position: 2, bookId: '24280', title: 'Les Mis\u00e9rables', votes: undefined, score: undefined, reportedRank: 2 },
     ]);
+  });
+
+  it('keeps counted position separate from displayed rank, score and votes', () => {
+    const rows = [
+      METRIC_ROW(788, 111, 'First', '133', '2 people voted'),
+      METRIC_ROW(802, 222, 'Second', '3,070', '3 people voted'),
+      METRIC_ROW(802, 333, 'Third', '132', '1 person voted'),
+    ].join('');
+    expect(parseListBooks(pageHtml({ rows }))).toEqual([
+      { position: 1, bookId: '111', title: 'First', reportedRank: 788, score: 133, votes: 2 },
+      { position: 2, bookId: '222', title: 'Second', reportedRank: 802, score: 3070, votes: 3 },
+      { position: 3, bookId: '333', title: 'Third', reportedRank: 802, score: 132, votes: 1 },
+    ]);
+  });
+
+  it('leaves metrics undefined when the row omits them', () => {
+    const rows = METRIC_ROW(9, 444, 'No metrics', '', '');
+    const parsed = parseListBooks(pageHtml({ rows }));
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].position).toBe(1);
+    expect(parsed[0].reportedRank).toBe(9);
+    expect(parsed[0].votes).toBeUndefined();
+    expect(parsed[0].score).toBeUndefined();
   });
 
   it('ignores non-book rows (no itemscope) outside the table', () => {
@@ -88,6 +125,21 @@ describe('parseListPage', () => {
       '<div class="pagination"><a class="previous_page" href="/list/show/35177.Some_Slug?page=1">\u2190 Previous</a> ' +
       '<em class="current">4</em></div>';
     expect(parseListPagination(pageHtml({ pagination })).hasNextPage).toBe(false);
+  });
+
+  it('ignores a decorative next_page label and a disabled next anchor', () => {
+    const pagination =
+      '<div class="pagination"><span class="next_page">Next \u2192</span> ' +
+      '<a class="next_page disabled" href="?page=2">Next \u2192</a></div>';
+    expect(parseListPagination(pageHtml({ pagination }))).toEqual({ hasNextPage: false });
+  });
+
+  it('accepts a real next anchor with href before class', () => {
+    const pagination = '<div class="pagination"><a href="?page=2" class="next_page">Next \u2192</a></div>';
+    expect(parseListPagination(pageHtml({ pagination }))).toEqual({
+      hasNextPage: true,
+      nextPageHref: '?page=2',
+    });
   });
 });
 

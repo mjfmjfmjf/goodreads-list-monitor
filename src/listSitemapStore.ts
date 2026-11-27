@@ -6,6 +6,7 @@ export interface ListSitemapFileRow {
   shardId: number;
   url: string;
   indexLastmod?: string;
+  snapshotDate?: string;
   etag?: string;
   lastModified?: string;
   sha256?: string;
@@ -40,6 +41,7 @@ const toFileRow = (row: any): ListSitemapFileRow => ({
   shardId: row.shard_id,
   url: row.url,
   indexLastmod: row.index_lastmod ?? undefined,
+  snapshotDate: row.snapshot_date ?? undefined,
   etag: row.etag ?? undefined,
   lastModified: row.last_modified ?? undefined,
   sha256: row.sha256 ?? undefined,
@@ -79,6 +81,7 @@ export interface ListSitemapPassInput {
   shardId: number;
   url: string;
   indexLastmod?: string;
+  snapshotDate?: string;
   etag?: string;
   lastModified?: string;
   sha256?: string;
@@ -98,6 +101,7 @@ const passParams = (input: ListSitemapPassInput) => ({
   shardId: input.shardId,
   url: input.url,
   indexLastmod: input.indexLastmod ?? null,
+  snapshotDate: input.snapshotDate ?? null,
   etag: input.etag ?? null,
   lastModified: input.lastModified ?? null,
   sha256: input.sha256 ?? null,
@@ -117,14 +121,14 @@ export function beginListSitemapPass(input: ListSitemapPassInput): void {
   getDb()
     .prepare(`
       INSERT INTO list_sitemap_files (
-        shard_id, url, index_lastmod, etag, last_modified, sha256,
+        shard_id, url, index_lastmod, snapshot_date, etag, last_modified, sha256,
         bytes_compressed, bytes_uncompressed, http_status, duration_ms, entries,
         lastmod_min, lastmod_max, cursor_list_id, cursor_index, processed_entries,
         new_ids, stale_ids, recent_ids, unchanged_ids, unknown_ids, scraped,
         failed, gone_ids, capped_ids, pass_started_at, pass_completed_at,
         fetched_at, parsed_at, status, error
       ) VALUES (
-        @shardId, @url, @indexLastmod, @etag, @lastModified, @sha256,
+        @shardId, @url, @indexLastmod, @snapshotDate, @etag, @lastModified, @sha256,
         @bytesCompressed, @bytesUncompressed, @httpStatus, @durationMs, @entries,
         @lastmodMin, @lastmodMax, NULL, NULL, 0,
         0, 0, 0, 0, 0, 0,
@@ -134,6 +138,7 @@ export function beginListSitemapPass(input: ListSitemapPassInput): void {
       ON CONFLICT(shard_id) DO UPDATE SET
         url=excluded.url,
         index_lastmod=excluded.index_lastmod,
+        snapshot_date=excluded.snapshot_date,
         etag=excluded.etag,
         last_modified=excluded.last_modified,
         sha256=excluded.sha256,
@@ -172,6 +177,7 @@ export function resumeListSitemapPass(input: ListSitemapPassInput): void {
       UPDATE list_sitemap_files SET
         url=@url,
         index_lastmod=@indexLastmod,
+        snapshot_date=@snapshotDate,
         etag=@etag,
         last_modified=@lastModified,
         sha256=@sha256,
@@ -238,4 +244,113 @@ export function markListSitemapFileError(shardId: number, message: string): void
   getDb()
     .prepare("UPDATE list_sitemap_files SET status='error', error=?, pass_completed_at=? WHERE shard_id=?")
     .run(message.slice(0, 500), new Date().toISOString(), shardId);
+}
+
+// ── snapshot ledger + per-list sitemap membership ───────────────────
+
+export interface ListSitemapSnapshotRow {
+  snapshotDate: string;
+  shardCount: number;
+  entries: number | null;
+  firstSeenAt: string;
+  completedAt: string | null;
+  status: 'in_progress' | 'done';
+}
+
+const toSnapshotRow = (row: any): ListSitemapSnapshotRow => ({
+  snapshotDate: row.snapshot_date,
+  shardCount: row.shard_count,
+  entries: row.entries ?? null,
+  firstSeenAt: row.first_seen_at,
+  completedAt: row.completed_at ?? null,
+  status: row.status,
+});
+
+// Recomputed from the shard rows rather than incremented, so a retried pass or
+// an old crawler replaying a shard cannot double-count. One statement, no
+// transaction — safe alongside the live crawlers.
+export function syncSnapshotFromShards(snapshotDate: string): void {
+  getDb()
+    .prepare(`
+      INSERT INTO list_sitemap_snapshots
+        (snapshot_date, shard_count, entries, first_seen_at, completed_at, status)
+      SELECT snapshot_date,
+             COUNT(*),
+             SUM(entries),
+             MIN(COALESCE(pass_started_at, fetched_at, parsed_at, datetime('now'))),
+             CASE WHEN SUM(CASE WHEN status != 'done' THEN 1 ELSE 0 END) = 0
+                  THEN MAX(pass_completed_at) ELSE NULL END,
+             CASE WHEN SUM(CASE WHEN status != 'done' THEN 1 ELSE 0 END) = 0
+                  THEN 'done' ELSE 'in_progress' END
+      FROM list_sitemap_files
+      WHERE snapshot_date = ?
+      GROUP BY snapshot_date
+      ON CONFLICT(snapshot_date) DO UPDATE SET
+        shard_count=excluded.shard_count,
+        entries=excluded.entries,
+        completed_at=excluded.completed_at,
+        status=excluded.status
+    `)
+    .run(snapshotDate);
+}
+
+export function getListSitemapSnapshot(snapshotDate: string): ListSitemapSnapshotRow | undefined {
+  const row = getDb().prepare('SELECT * FROM list_sitemap_snapshots WHERE snapshot_date = ?').get(snapshotDate);
+  return row ? toSnapshotRow(row) : undefined;
+}
+
+// Zero-entry shards (the old 2026-11-07 rows) are not a usable generation.
+export function getLatestCompleteListSitemapSnapshot(): ListSitemapSnapshotRow | undefined {
+  const row = getDb()
+    .prepare(`SELECT * FROM list_sitemap_snapshots
+              WHERE status='done' AND COALESCE(entries, 0) > 0
+              ORDER BY snapshot_date DESC LIMIT 1`)
+    .get();
+  return row ? toSnapshotRow(row) : undefined;
+}
+
+export interface ListSitemapMembershipEntry {
+  id: string;
+  lastmod?: string;
+}
+
+const MEMBERSHIP_CHUNK = 500;
+
+// Batched single statements — never one .run() per list inside a read iterator,
+// never a wrapping db.transaction. Monotonic on re-walk: first date only moves
+// backwards, last date only forwards, lastmod keeps the newest observation.
+export function upsertListSitemapMembership(entries: ListSitemapMembershipEntry[], snapshotDate: string): number {
+  const db = getDb();
+  let written = 0;
+
+  for (let i = 0; i < entries.length; i += MEMBERSHIP_CHUNK) {
+    const chunk = entries.slice(i, i + MEMBERSHIP_CHUNK);
+    if (chunk.length === 0) continue;
+    const values = Array.from({ length: chunk.length }, () => '(?, ?, ?, ?)').join(', ');
+    const params: (string | null)[] = [];
+    for (const entry of chunk) {
+      params.push(entry.id, snapshotDate, snapshotDate, entry.lastmod ?? null);
+    }
+    db.prepare(`
+      INSERT INTO list_sitemap_lists
+        (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+      VALUES ${values}
+      ON CONFLICT(list_id) DO UPDATE SET
+        first_sitemap_date = CASE WHEN excluded.first_sitemap_date < list_sitemap_lists.first_sitemap_date
+                                  THEN excluded.first_sitemap_date
+                                  ELSE list_sitemap_lists.first_sitemap_date END,
+        last_sitemap_date = CASE WHEN excluded.last_sitemap_date > list_sitemap_lists.last_sitemap_date
+                                 THEN excluded.last_sitemap_date
+                                 ELSE list_sitemap_lists.last_sitemap_date END,
+        last_sitemap_lastmod = CASE
+          WHEN excluded.last_sitemap_lastmod IS NULL THEN list_sitemap_lists.last_sitemap_lastmod
+          WHEN list_sitemap_lists.last_sitemap_lastmod IS NULL THEN excluded.last_sitemap_lastmod
+          WHEN julianday(excluded.last_sitemap_lastmod) > julianday(list_sitemap_lists.last_sitemap_lastmod)
+            THEN excluded.last_sitemap_lastmod
+          ELSE list_sitemap_lists.last_sitemap_lastmod END
+    `).run(...params);
+    written += chunk.length;
+  }
+
+  return written;
 }

@@ -101,6 +101,8 @@ const completed = (books: any[] = []): ScrapeListBooksResult => ({
   books,
   pagesRead: 1,
   completed: true,
+  completionReason: 'natural',
+  reconcileEligible: true,
 });
 
 interface ScrapeCall {
@@ -135,6 +137,7 @@ beforeEach(() => {
 
   const db = getDb();
   db.exec('DELETE FROM list_scrapes');
+  db.exec('DELETE FROM list_books');
   db.exec('DELETE FROM list_sitemap_files');
   db.exec('DELETE FROM books');
 });
@@ -263,7 +266,7 @@ describe('runListSitemapMonitor apply mode', () => {
 
   it('does not mark a --listMaxPages-capped crawl as scraped', async () => {
     const { fetch } = fetchShards([{ shardId: 388, entries: [{ id: '1', lastmod }] }]);
-    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, lastStatus: 200 }));
+    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, completionReason: 'user-cap', reconcileEligible: false, lastStatus: 200 }));
 
     await runListSitemapMonitor(
       { start: 388, files: 1, listMaxPages: 1 },
@@ -274,9 +277,34 @@ describe('runListSitemapMonitor apply mode', () => {
     expect(getListSitemapFile(388)).toMatchObject({ status: 'done', cappedIds: 1, scraped: 0, failed: 0 });
   });
 
+  it('treats a Goodreads 100-page cap as a reconciled reachable-span scrape', async () => {
+    const { fetch } = fetchShards([{ shardId: 388, entries: [{ id: '1', lastmod }] }]);
+    const { scrape } = makeScrape(() => ({
+      books: [book('capped-book')],
+      pagesRead: 100,
+      completed: false,
+      completionReason: 'site-cap',
+      reconcileEligible: true,
+      lastStatus: 200,
+    }));
+
+    await runListSitemapMonitor(
+      { start: 388, files: 1 },
+      { fetch, scrapeList: scrape, sleep: noSleep, logPath, now },
+    );
+
+    expect(getListSitemapFile(388)).toMatchObject({ status: 'done', scraped: 1, failed: 0 });
+    // The injected scrape stub does not call the real ledger helper; live
+    // scrapeListBooksDetailed stamps last_reconciled_at/reachable_capped itself.
+    expect(loadListScrape('1')).toBeUndefined();
+    expect(readLog()).toContainEqual(expect.objectContaining({
+      event: 'scrape', list: '1', completionReason: 'site-cap', pages: 100,
+    }));
+  });
+
   it('marks a 404/410 list as gone so it is not retried', async () => {
     const { fetch } = fetchShards([{ shardId: 388, entries: [{ id: '1', lastmod }] }]);
-    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, lastStatus: 404 }));
+    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, completionReason: 'error', reconcileEligible: false, lastStatus: 404 }));
 
     await runListSitemapMonitor(
       { start: 388, files: 1 },
@@ -291,7 +319,7 @@ describe('runListSitemapMonitor apply mode', () => {
 
   it('records a non-connectivity failure without marking the list', async () => {
     const { fetch } = fetchShards([{ shardId: 388, entries: [{ id: '1', lastmod }] }]);
-    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, lastStatus: 500 }));
+    const { scrape } = makeScrape(() => ({ books: [], pagesRead: 1, completed: false, completionReason: 'error', reconcileEligible: false, lastStatus: 500 }));
 
     await runListSitemapMonitor(
       { start: 388, files: 1 },

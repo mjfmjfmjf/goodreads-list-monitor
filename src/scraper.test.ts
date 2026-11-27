@@ -1,6 +1,62 @@
 import { describe, expect, it } from 'vitest';
 import * as cheerio from 'cheerio';
-import { extractAuthorId, acceptAuthorListMatch, findOnAuthorPage, extractShelfPageLinks, isPermanentAuthorPageFailure, parseTagListPage, parseAuthorStats, reanchorShelfPage, parseListTags, parseListMeta } from './scraper.ts';
+import { extractAuthorId, acceptAuthorListMatch, findOnAuthorPage, extractShelfPageLinks, isPermanentAuthorPageFailure, parseTagListPage, parseAuthorStats, reanchorShelfPage, parseListTags, parseListMeta, parseListBookVoteMetrics, parseListBookPage } from './scraper.ts';
+
+describe('parseListBookVoteMetrics', () => {
+  it('reads votes and score from the whole list row, even outside .greyText.smallText', () => {
+    const $ = cheerio.load(`<table><tr><td class="number">29</td><td>
+      <a class="bookTitle" href="/book/show/123"><span itemprop="name">The Woman in the Window</span></a>
+      <span class="greyText smallText uitext"><span class="minirating">3.93 avg rating — 923,122 ratings</span></span>
+      <div style="margin-top: 5px">
+        <a class="gr-button">Vote For This Book</a>
+        <div id="list_book_data">
+          <span class="smallText uitext">
+            <a>score: 5,906</a>,
+            <span class="greyText">and</span>
+            <a id="loading_link_871969">63 people voted</a>
+          </span>
+        </div>
+      </div>
+    </td></tr></table>`);
+    // The old scoped lookup only saw the rating line, never the vote line.
+    expect($('tr').find('.greyText.smallText').text()).toContain('3.93 avg rating');
+    expect($('tr').find('.greyText.smallText').text()).not.toContain('people voted');
+    expect(parseListBookVoteMetrics($('tr').text())).toEqual({ votes: 63, score: 5906 });
+  });
+
+  it('returns undefined when the row has no vote/score text', () => {
+    expect(parseListBookVoteMetrics('Vote For This Book')).toEqual({ votes: undefined, score: undefined });
+  });
+});
+
+describe('parseListBookPage', () => {
+  it('counts one book per itemscope row despite two .bookTitle anchors per row', () => {
+    const row = (rank: number, id: string, title: string, votes: number, score: string) => `
+      <tr itemscope itemtype="http://schema.org/Book">
+        <td class="number">${rank}</td>
+        <td>
+          <a class="bookTitle" itemprop="url" href="/book/show/${id}-slug"><span itemprop="name">${title}</span></a>
+          <a class="authorName" href="/author/show/77.Author">Author</a>
+          <span class="greyText smallText uitext"><span class="minirating">3.93 avg rating — 923,122 ratings</span></span>
+          <span class="smallText uitext">
+            <a>score: ${score}</a>, <span class="greyText">and</span>
+            <a id="loading_link_1">${votes} people voted</a>
+          </span>
+          <a class="bookTitle" target="_blank" rel="noopener noreferrer" href="/book/show/${id}-slug">${title}</a>
+        </td>
+      </tr>`;
+    const html = `<div id="all_votes"><table class="tableList">${row(29, '123', 'The Woman in the Window', 63, '5,906')}${row(734, '456', 'Tied Short Story', 1, '99')}</table></div>`;
+
+    const books = parseListBookPage(html, 9);
+    expect(books.map((book) => book.id)).toEqual(['123', '456']);
+    expect(books.map((book) => book.position)).toEqual([1, 2]);
+    expect(new Set(books.map((book) => book.position)).size).toBe(books.length);
+    // td.number is Goodreads' competition rank (ties/jumps), not row position.
+    expect(books.map((book) => book.reportedRank)).toEqual([29, 734]);
+    expect(books[0]).toMatchObject({ title: 'The Woman in the Window', votes: 63, score: 5906, page: 9 });
+    expect(books[1]).toMatchObject({ votes: 1, score: 99, page: 9 });
+  });
+});
 
 describe('extractAuthorId', () => {
   it('returns the bare id as-is', () => {

@@ -3,6 +3,7 @@ import { BrowserContext, Page } from 'playwright';
 import { createInterface } from 'readline';
 import { getDb } from './db.ts';
 import { getBook, CachedBook } from './storage.ts';
+import { globalListPosition, markListBooksReconciled, reconcileListBooks, upsertListBooks } from './listBooks.ts';
 import { withDbLockRetry, httpCallInfo } from './utils.ts';
 import {
   getBrowserContext,
@@ -132,6 +133,8 @@ export function ensureListTables(): void {
   if (!have.has('total_books')) db.exec('ALTER TABLE list_walk ADD COLUMN total_books INTEGER');
   if (!have.has('walkable_books')) db.exec('ALTER TABLE list_walk ADD COLUMN walkable_books INTEGER');
   if (!have.has('resume_pos')) db.exec('ALTER TABLE list_walk ADD COLUMN resume_pos INTEGER');
+  if (!have.has('last_reconciled_at')) db.exec('ALTER TABLE list_walk ADD COLUMN last_reconciled_at TEXT');
+  if (!have.has('reachable_capped')) db.exec('ALTER TABLE list_walk ADD COLUMN reachable_capped INTEGER NOT NULL DEFAULT 0');
 }
 
 export function getListWalkRow(listId: string): ListWalkRow | undefined {
@@ -328,6 +331,12 @@ export async function walkOneList(
   let pageNum = prior?.status === 'started' && !options.force ? Math.max(1, prior.current_page ?? 1) : 1;
   const resumePage = prior?.status === 'started' && !options.force ? pageNum : 0;
   const resumePos = prior?.status === 'started' && !options.force ? (prior.resume_pos ?? 0) : 0;
+  const freshWalk = resumePage === 0;
+  const walkStartedAt = new Date().toISOString();
+  // Set only when the walk really covered the whole list (or its reachable
+  // 100-page span). Resumed/throttled/budgeted/error reads never reconcile.
+  let reconcileEligible = false;
+  let reachableCapped = false;
 
   console.log(chalk.cyan.bold(`\n   ➜ LIST START ${listId}${prior?.title ? ` "${prior.title}"` : ''} — direction=${options.direction}${resumePage > 0 ? `, resuming page ${resumePage}` : ''} (run #${summary.listsWalked})`));
 
@@ -459,6 +468,24 @@ export async function walkOneList(
     currentTotals = { totalPages: parsed.totalPages, totalBooks: parsed.totalBooks, walkableBooks: parsed.walkableBooks };
     console.log(chalk.cyan(`   📖 list ${listId} "${parsed.title}" — page ${pageNum} (${parsed.books.length} entries)${resumePage > 0 && pageNum === resumePage && resumePos > 0 ? `, resuming after position ~${resumePos}` : ''}`));
 
+    // Goodreads renumbers positions to 1..N on every page. Convert the stored
+    // global resume position to a per-page offset: page k starts at (k-1)*100+1.
+    const globalOffset = (pageNum - 1) * 100;
+
+    // Record every parsed row BEFORE resume/skip/processBook decisions, so a
+    // skipped or throttled book still counts as observed on this list page.
+    if (!options.dryRun && parsed.books.length > 0) {
+      upsertListBooks(parsed.books.map((book) => ({
+        listId,
+        bookId: book.bookId,
+        seenAt: walkStartedAt,
+        votes: book.votes,
+        score: book.score,
+        position: globalListPosition(pageNum, book.position),
+        reportedRank: book.reportedRank,
+      })));
+    }
+
     // A page with zero books is the real end of the list — Goodreads lists with
     // < 100 books have no pagination, and asking for page=2..N on them returns
     // empty pages that still parse as "has next" (markup quirk). Stop on empty
@@ -466,15 +493,13 @@ export async function walkOneList(
     if (parsed.books.length === 0) {
       if (pageNum > 1) {
         console.log(chalk.gray(`   ↛ list ${listId} page ${pageNum} returned 0 books — reached the real end after ${pageNum - 1} page${pageNum === 2 ? '' : 's'}.`));
+        reconcileEligible = freshWalk;
       } else {
         console.log(chalk.yellow(`   ⚠️  list ${listId} page 1 returned 0 books — nothing to walk.`));
       }
       break;
     }
 
-    // Goodreads renumbers positions to 1..N on every page. Convert the stored
-    // global resume position to a per-page offset: page k starts at (k-1)*100+1.
-    const globalOffset = (pageNum - 1) * 100;
     const effectiveResume = resumePage > 0 && pageNum === resumePage ? resumePos - globalOffset : 0;
     markStarted(pageNum, resumePos);
 
@@ -534,7 +559,11 @@ export async function walkOneList(
     } else {
       if (parsed.hasNextPage) {
         console.log(chalk.gray(`   ↛ ${listId} stopped at Goodreads' ${MAX_LIST_PAGE_NUMBER}-page cap (list continues beyond it but is not reachable).`));
+        reachableCapped = true;
       }
+      // A fresh full walk (natural end or reachable cap) is the only case in
+      // which absence means the book left the list.
+      reconcileEligible = freshWalk;
       break;
     }
   }
@@ -557,6 +586,11 @@ export async function walkOneList(
         walkable_books: started?.walkable_books,
         resume_pos: null,
       });
+      if (reconcileEligible) {
+        const reconciledAt = new Date().toISOString();
+        reconcileListBooks(listId, { now: reconciledAt, walkStartedAt });
+        markListBooksReconciled(listId, { at: reconciledAt, reachableCapped });
+      }
     }
     if (next) {
       console.log(chalk.green(`   ➡️  ${listId} done → next chain list: ${next.label} (${next.listId})`));

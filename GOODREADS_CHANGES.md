@@ -3,6 +3,36 @@
 Record whenever Goodreads changes a page in a way that forces a code change.
 Newest entry on top. Timestamp format: `YYYY/MM/DD HH:MM` (local time).
 
+## 2026/11/25 19:35 — List page: decorative next_page label caused phantom empty pages
+
+Not a confirmed site change — pagination-rule divergence found while diagnosing
+`list-book-backfill` recording `empty-page` errors on one-page lists with HTTP
+200. The axios `scrapeListBooksDetailed()` followed any `.next_page` element,
+including a decorative span/label outside a real pager anchor, so it requested
+a nonexistent page 2 and then classified the empty response as an untrustworthy
+`empty-page`. The browser walker's `parseListPagination()` already required a
+real `<div class="pagination">` anchor. Fix: extracted that rule to
+`src/listPagination.ts`, made both readers use it, and tightened it to ignore
+disabled anchors and hrefs without an explicit `page=N` parameter. A one-page
+list now ends `natural` and reconciles normally; a genuinely empty mid-walk
+page still stays non-reconcilable by design. No throttling/pacing change.
+
+## 2026/11/25 14:13 — List page: vote line scope and duplicate title anchors
+
+Not a Goodreads change — parser scoping findings from a saved `/list/show/1112`
+page. The vote line (`score: N, and N people voted`) sits in a sibling
+`span.smallText.uitext`; `.greyText.smallText` only holds the minirating. The
+axios `scrapeListBooksDetailed()` parser therefore stored NULL `votes`/`score`
+on every early `list_books` row even though `position`/`reported_rank` parsed.
+The same page has 100 `<tr itemscope>` rows but 200 `.bookTitle` anchors
+(cover link + text link), so the anchor-based loop counted every book twice and
+produced overlapping odd `position` values. Fix: `parseListBookVoteMetrics()`
+reads the whole `<tr>` text, and `parseListBookPage()` iterates
+`#all_votes tr[itemscope]` using the first `.bookTitle`, matching the browser
+parser; offline regression tests added. Repeated `td.number` values (e.g. 734
+or 843 on `/list/show/1139`) are Goodreads' tied competition ranks, not
+positions. No throttling change.
+
 ## 2026/11/14 16:14 — List header omits the creation year for current-year lists
 
 Goodreads drops the year from a list's header meta when the list was created in

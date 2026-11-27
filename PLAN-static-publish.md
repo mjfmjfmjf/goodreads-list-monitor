@@ -35,13 +35,15 @@ npm run publish-site -- [--out <dir>] [--limit <n>]
 ```
 
 - `--out` output directory (default `./publish`).
-- `--limit` rows per report (default 1000).
+- `--limit` rows per report (default 1000; **list reports default to 2000**).
+  An explicit `--limit` overrides both defaults.
 
 ## Output layout
 
 ```
 publish/
   index.html
+  about.html
   per-field.html
   ratings-histogram.html
   publication-years.html
@@ -55,9 +57,11 @@ publish/
   book-detail/     by-language, by-format, by-page-count,
                    publishers-most-books, publishers-most-ratings
   titles/          first-char, last-char, first-word (see below)
+  genres/          books-and-ratings, similarity-tags (see below)
   year/            38 reports (2027..1990, see below)
-  lists/           7 reports (see below), incl. top-list-tags
-  tags/            top-tags, books-on-tag-first-pages, 18 tag book reports (see below)
+  lists/           11 reports (see below), incl. histograms, recently-updated,
+                    missing-from-sitemap, static-lists, and top-list-tags
+  tags/            top-tags, books-on-tag-first-pages, coverage, 18 tag book reports (see below)
 ```
 
 ## Page shell
@@ -98,6 +102,16 @@ a scalar distinct count is meaningful). Coverage predicates match
 `[]`, `tags` excludes `{}`). It includes the derived `book_page` rating-stat
 columns and the `books` flags used by the static reports. Only cheap aggregate
 queries are used — the CLI's 20M-row genres/tags JSON scan is not repeated.
+
+## Overall: About this project (implemented)
+
+`about.html` is generated from `docs/ABOUT.md` by `src/aboutPage.ts`. It sits
+first in the **Overall** nav after Overview and is linked from the overview
+intro. The markdown source covers the project's purpose, origin, scraping
+evolution, current November 2026 cadence, and traffic goals; the renderer
+handles headings, paragraphs, bullets, inline code, bold, and links. External
+links open in a new tab, and the page uses the shared `.prose` CSS for a
+comfortable reading width.
 
 ## Overall: Ratings Histogram (implemented)
 
@@ -279,6 +293,14 @@ Nav labels: `Top Authors by Avg Rating (min 1k ratings)` and `Bottom Authors by
 Avg Rating (min 1k ratings)`. The top report ties by more ratings, then name;
 the bottom report sorts ascending but still puts more ratings first on a tie,
 then name. These are additions — the min-100k/min-10k reports stay.
+
+All nine ranked author reports (Top Authors by Ratings through Bottom Authors by
+Avg Rating (min 1k ratings)) expose the same five client-side sortable columns:
+`Ratings`, `Reviews`, `Shelves`, `Catalog pages`, and `Avg rating`. The column
+that produced the ranking is bolded and starts with the arrow; clicking any
+header toggles desc→asc→desc and ties break by author id. The author histogram
+page is unchanged.
+
 ## What is a work? (book id vs work id vs work)
 
 Goodreads has three related identities; the reports use all three:
@@ -638,8 +660,9 @@ the only book table without the author link.
 
 ## Lists (implemented)
 
-Top-N tables (N = `--limit`, default 1000) over `list_meta` (~46k lists and
-growing), plus the **top list tags** report over the unified `list_tags` xref.
+Top-N tables (N = `--limit`, default 2000 for all list reports) over `list_meta`
+(~46k lists and growing), plus the **top list tags** report over the unified
+`list_tags` xref.
 List titles come from `list_scrapes.list_name` (nearly every row has one);
 `lists` only holds a few hundred rows, so it is not used. These are small
 tables, not histograms.
@@ -651,6 +674,9 @@ tables, not histograms.
 | `lists/most-likes` | `num_likes` | desc |
 | `lists/earliest-created` | `created_at` | asc |
 | `lists/latest-created` | `created_at` | desc |
+| `lists/histograms` | 5 distributions (see below) | all buckets, no top-N |
+| `lists/most-recently-updated` | `last_changed` | desc, fixed top 2000 |
+| `lists/missing-from-sitemap` | `last_sitemap_date` | desc (NULLs last), fixed top 2000 |
 | `lists/creators-most-lists` | lists per creator | desc |
 
 List report columns — always show every attribute, with the report's sort
@@ -670,6 +696,48 @@ attribute first: `#`, `List` (link), `Books`, `Voters`, `Likes`, `Created`,
   states "Based on N lists with likes data (of M lists)."
 - Ties break on `list_id` ascending.
 
+`lists/most-recently-updated` is a fixed top-2000 report, independent of
+`--limit`, over rows where `last_changed` is non-NULL and `num_changed > 0`;
+new and never-changed lists are excluded. The default order is `last_changed`
+descending with `list_id` ascending as the tie-break. Columns: `#`,
+`Last changed`, `Changes`, `List` (link), `Books`, `Voters`, `Likes`, `Created`,
+`Creator` (link). NULL values render `—`. `Last changed`, `Changes`, `Books`,
+`Voters`, and `Likes` are client-side sortable, toggling desc→asc→desc; every
+sort falls back to `list_id` ascending on ties, and NULLs always sort last.
+
+`lists/missing-from-sitemap` is a fixed top-2000 report of sitemap gaps that
+were re-read since the latest complete snapshot. A gap is a known list with no
+`list_sitemap_lists` row or a `last_sitemap_date` older than the snapshot's
+`DATE(index_lastmod)`; only rows with `list_checks.last_verified_at`, a latest
+outcome other than `gone`, and at most 3 `error`/`throttled`/`gone` events in the
+trailing 30 days are published. Columns: `#`, `Last sitemap`, `Last verified`,
+`Changes`, `List` (link), `Books`, `Voters`, `Likes`, `Created`, `Creator`. Unlike
+the updated report, `num_changed = 0` rows are kept. Default order is
+`last_sitemap_date` descending (NULLs last), `list_id` ascending; `Last
+sitemap`, `Last verified`, `Changes`, `Books`, `Voters`, and `Likes` are
+client-side sortable. Blank `Last sitemap` means "never in any sitemap".
+
+`lists/histograms` puts five distributions on one page, each with a `Range /
+Lists / Share` table (largest bucket first) and a footer noting the observed
+range and how many rows were excluded for lacking that value. The data is read
+from raw `list_meta` fields, so NULL book/voter counts stay "unknown" instead of
+becoming zero:
+
+Ranges are upper-exclusive (`100-200` means 100–199). Most lists are small
+(77% have <100 books, 92% <100 voters, 31% have zero likes), so the low end is
+split more finely than the original sketch:
+
+- **Books per list**: `<10`, `10-25`, `25-50`, `50-100`, 100-wide to `900-1k`,
+  1k-wide to `9k-10k`, then `10k-20k`, `20k-30k`, `30k-50k`, `>50k`.
+- **Voters per list**: same low/fine bands, then `10k-20k`, `20k-50k`,
+  `50k-100k`, `>100k`.
+- **Likes per list**: `0`, `1-9`, `10-25`, `25-50`, `50-100`, 100-wide to
+  `900-1k`, 1k-wide to `9k-10k`, then `10k-20k`, `>20k`.
+- **Lists per creator**: `1`, `2-9`, 10-wide to `90-100`, 100-wide to `900-1k`,
+  `>1k`; rows without a `creator_id` are excluded and reported as missing.
+- **Lists by created year**: one row per year parsed from `created_at`
+  (chronological), with an `Unknown year` row for unparseable values.
+
 Creator report columns: `#`, `Creator` (link), `Lists created`, `Books`,
 `Voters`, `Likes` (sums over that creator's lists). Default order is `Lists
 created` descending, tie-break `creator_id` ascending. All four numeric
@@ -686,12 +754,14 @@ lists-created link. The Creator cell uses the shared lists-created link
 described above for rows that have an id.
 
 Data: `list_meta` (`num_books`, `num_voters`, `num_likes`, `created_at`,
-`creator_id`, `creator_name`) joined to `list_scrapes.list_name`. All rows fit
-in memory, so this is a small single pass (unlike the 18.6M-book pass).
+`created_at_raw`, `creator_id`, `creator_name`, `meta_missing`, `is_static`,
+`num_changed`, `last_changed`, `first_seen`, `last_seen`) joined to
+`list_scrapes.list_name`. All rows fit in memory, so this is a small single pass
+(unlike the 18.6M-book pass).
 
 ### List metadata backfill (implemented)
 
-The six list reports and the creators report only rank lists that have a
+The list reports and the creators report only rank lists that have a
 `list_meta` row, so lists that were discovered but never book-crawled are
 invisible. Coverage today: 122,277 lists in `list_scrapes`, but only 46,247
 `list_meta` rows (76,031 lists with no metadata), and ~5,970 existing rows have
@@ -784,7 +854,7 @@ NULL, or simply sorted out by the tie-break/limit before changing the report.
 ### Top list tags (moved here from Tags; implemented)
 
 - `lists/top-list-tags` — **top N** list tags by number of lists carrying them
-  (N = `--limit`, default 1000), from the unified `list_tags` xref (sidebar
+  (N = `--limit`, default 2000 for list reports), from the unified `list_tags` xref (sidebar
   reads + directory walks). This report belongs under **Lists**, not Tags,
   because it ranks Listopia tags; its path and nav entry move to the Lists
   section.
@@ -796,6 +866,26 @@ NULL, or simply sorted out by the tie-break/limit before changing the report.
 - Includes every tag (no `--exclude-walked` filter).
 
 ## Tags
+
+### Tag coverage (implemented 2026/11/24)
+
+`tags/coverage.html` is the HTML form of `./tagCoverage.sh --limit 10000`. It
+reuses `computeTagCoverage` from `src/tagCoverage.ts` over rows streamed from
+`tag_books` (so site generation never materializes the 1.55M-row xref array),
+with the same greedy pick order and `SHELF_HARVEST_BOOK_CAP` scoring cap. The
+report is capped at `TAG_COVERAGE_REPORT_LIMIT = 10,000` tags.
+
+Columns match the CLI: `#`, Tag, Books unique (single-tag count), Avg ratings,
+Added (new uncovered books), Combined (cumulative unique books), Missing, and
+Coverage %. The tag name links to `https://www.goodreads.com/shelf/show/<tag>`;
+a `(genre)` marker is shown and linked to
+`https://www.goodreads.com/genres/<tag>` only when the tag exactly matches a
+`genres.name` entry — the same rule the CLI uses to append `(genre)`. Links open
+in a new tab, and the cell is `dir="ltr"` so RTL tag names stay aligned.
+
+The CLI also direction-isolates RTL tag names with LRI/PDI before padding so
+terminal bidi reordering cannot shift the numeric columns on rows such as
+`شعر` and `تاريخ`.
 
 ### Top tags from the /shelf directory snapshot (implemented 2026/11/20)
 
@@ -887,6 +977,19 @@ Top Tags and Books on First Page of Tags.
   per work (work rep preferred), works with at least 1,000 ratings, all genres
   up to 2,000 (1,348 today). Ties break on genre name. See `PLAN-genres-tags.md`
   for the prototype CLI and decisions.
+- Genres: `genres/similarity-tags` (implemented 2026/11/24) is the HTML form of
+  `./tagPairings.sh --byGenre`. It reads `genre_tag_xref` rows with
+  `kind='similarity'` only (curated `exact`/`cognate` mappings are omitted),
+  groups by `genre_name`, and sorts genres and their tags alphabetically. Each
+  row shows the genre linked to `/genres/<genre>`, a `(tag)` link to the
+  same-named shelf (`/shelf/show/<genre>`), the tag count in parentheses, and
+  the comma-separated similarity tags each linked to their own shelf with its
+  exact match percentage. Because the xref stores no score, the percentage is
+  recomputed at publish time from `tag_books` with `rankPairings()` (shared
+  books ÷ union, the same Jaccard the CLI uses); `n/a` means that genre or tag
+  has no scraped book set. Run `./tagPairings.sh --loadXref <pct>` first to
+  populate the xref; the report renders an empty-state note if no similarity
+  rows are committed.
 - MAYBE (not implemented): a `book_genre_xref(book_id, genre_name, position)`
   table could replace the per-publish JSON scan/parse of ~233k `books.genres`
   arrays and speed up generation. Recorded as a possible future model only,
@@ -897,12 +1000,64 @@ Top Tags and Books on First Page of Tags.
 optional tag links on the title reports (above). The **Tags** nav section is no
 longer empty: it holds the books-on-tag-first-pages report above (planned).
 
+## SEO metadata
+
+Every generated page carries an absolute self-referencing
+`<link rel="canonical">` in `<head>`, using the public site root from
+`--site-base-url` or `GOODREADS_SITE_BASE_URL` (default
+`https://philmcrew.com/goodreads_zeitgeist`). The home page canonical is the bare
+root (`/`); all other pages keep their `.html` filename. `runPublishSite()`
+collects the same URLs into `sitemap.xml`, which the HostPapa uploader sends with
+the rest of the generated directory. No `<lastmod>` is emitted because every
+page is rewritten on each publish; it would mark the whole site changed daily.
+This helps Google consolidate duplicate URLs and gives Search Console one
+complete discovery list; canonicals alone do not force indexing.
+
+Every page also gets a `<meta name="description">`. The default derives from the
+report's own first intro paragraph (HTML stripped, entities decoded, whitespace
+collapsed, scope-toggle navigation ignored, truncated on a word boundary at 180
+characters). Report families whose ranked rows are already in memory — author,
+year, list, book-list, tag, and tag-book reports — override that with a concise
+"Led by …" description built from the top three names; the top-rated-year pages
+include the leading book's ratings (e.g. `Divergent (4.5M ratings)`). Book-scope
+reports prefix the scope and report title so paired highest/lowest reports and
+all-language/English-only variants stay distinct; the by-language/by-format
+pages name their top values. Descriptions are snippet/CTR text, not a
+duplicate-indexing control; canonicals handle that.
+
+Every generated report page except `about.html` and `creator.html` also embeds a
+schema.org `Dataset` JSON-LD block. It uses the page's canonical URL as `url`
+and as the base for its unique `@id`; the generation timestamp is
+`dateModified`, and the unique meta description is the basis of a 50–5,000
+character dataset description. It declares `codeRepository` and a CC BY 4.0
+`license`. `creator` is Mitchell J. Friedman with `@id` ending in
+`creator.html#mitchell-j-friedman`, `url` to `creator.html`, and `sameAs` listing
+the GitHub profile, Goodreads user, and LinkedIn profile. Every non-root dataset
+has `isPartOf` pointing to the root `Goodreads Zeitgeist` collection.
+`variableMeasured` comes from a report-family mapping and names the table's
+columns (ratings, average rating, vote share, list voter count, etc.) rather
+than embedding row values. This is primarily for Google Dataset Search and
+other structured-data readers; it declares structure but does not itself make
+the site authoritative.
+
+Longer explanatory prose lives in `docs/report-notes/*.md`, rendered by
+`src/reportNotes.ts` into a `.report-note` section in the page shell between
+`Last generated` and the existing report intro. Keeping the note outside
+`content` means the derived and curated meta descriptions above are unchanged.
+A file named from the page's `activeId` (with `/` replaced by `-`) overrides the
+family note for that one page, so every report can have its own description
+without a code change. The three family files (`author-reports.md`,
+`top-rated-year.md`, and `derived-metrics.md`) remain fallbacks for pages without
+an override. Each author report has its own starter file; Top Rated by Year and
+derived book metrics still use family notes unless a per-year or per-metric file
+is added. Each file uses `{{placeholders}}` for the page's scope, report name, or
+year.
+
 ## Future
 
 - Shared `assets/style.css` instead of inline CSS.
 - Pagination / client-side sort for large reports.
 - Incremental generation (regenerate only changed reports).
-- Site index / sitemap of all pages.
 - Deploy step (rsync or git) — out of scope for now.
 - `publish/` is gitignored (generated output, not source).
 
@@ -912,8 +1067,8 @@ longer empty: it holds the books-on-tag-first-pages report above (planned).
   edition); Works = `is_work_rep = 1` (one row per work).
 - Book metric reports: **histogram + top-N table** for each metric.
 - Page-count sort toggle: **client-side sort** on a single page.
-- Lists: **top-N tables** (not histograms) from `list_meta` +
-  `list_scrapes.list_name`; titles come from `list_scrapes`, not `lists`; links
+- Lists: **top-N tables** from `list_meta` + `list_scrapes.list_name`, plus one
+  shared **histograms** page; titles come from `list_scrapes`, not `lists`; links
   use numeric `list_id` / `creator_id`.
 - Lists creator report: show **all** per-creator aggregates — lists created,
   books, voters, and likes — and make all four columns **client-side

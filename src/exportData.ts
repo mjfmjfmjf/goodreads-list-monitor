@@ -6,11 +6,14 @@ import chalk from 'chalk';
 
 // Sanitized CSV+gzip export of the shareable library-data tables (books,
 // authors, author_slugs, tag_books, genres, genre_tag_xref, list_tags,
-// list_tag_walk_history, list_meta, book_page, tag_stats, shelf_tag_directory,
-// lists, popular_by_date_book, tag_tail_scrapes, tag_tail_monitor_state).
+// list_tag_walk_history, list_books, list_meta, book_page, tag_stats, shelf_tag_directory,
+// lists, list_sitemap_lists, popular_by_date_book, tag_tail_scrapes,
+// tag_tail_monitor_state).
 // Deliberately EXCLUDES config (live session cookies / userId), browser_scrape
 // and author_scrape_failures (operational scrape checkpoints), list_scrapes and
-// list_walk (crawl bookkeeping), and the legacy list_tag_walks (superseded by
+// list_walk (crawl bookkeeping), the list-snapshot/check ledgers
+// (list_sitemap_snapshots, list_checks, list_check_events), and the legacy
+// list_tag_walks (superseded by
 // list_tags.from_directory, destined for removal). Not network-bound; reads
 // directly from the local DB and streams to disk so the ~4M-row books table
 // doesn't inflate memory.
@@ -21,7 +24,7 @@ import chalk from 'chalk';
 // unification, and it is being dropped — exporting it would produce a file with
 // no importer. list_tags carries the unified xref; list_tag_walk_history carries
 // the walk history (both exported and imported).
-export const EXPORT_TABLES = ['books', 'authors', 'author_slugs', 'tag_books', 'genres', 'genre_tag_xref', 'list_tags', 'list_tag_walk_history', 'list_meta', 'book_page', 'tag_stats', 'shelf_tag_directory', 'lists', 'popular_by_date_book', 'tag_tail_scrapes', 'tag_tail_monitor_state'] as const;
+export const EXPORT_TABLES = ['books', 'authors', 'author_slugs', 'tag_books', 'genres', 'genre_tag_xref', 'list_tags', 'list_tag_walk_history', 'list_books', 'list_meta', 'book_page', 'tag_stats', 'shelf_tag_directory', 'lists', 'list_sitemap_lists', 'popular_by_date_book', 'tag_tail_scrapes', 'tag_tail_monitor_state'] as const;
 
 // While exporting a large table (books is 11M+ rows), emit a live row-count
 // tick every N rows so a multi-minute export doesn't look hung.
@@ -47,6 +50,11 @@ export const EXCLUDED_TABLES = [
   'author_sitemap_files',
   'author_sitemap_candidates',
   'list_sitemap_files',
+  // Per-snapshot progress and per-list check outcomes/events are operational
+  // crawl state; only the report-facing list_sitemap_lists ledger is shared.
+  'list_sitemap_snapshots',
+  'list_checks',
+  'list_check_events',
   'authors_old_20261003',
   'emrys_09_04_books',
   'emrys_09_04_tags',
@@ -175,5 +183,5 @@ export function printExportResult(r: ExportBatchResult, outDir: string): void {
     const secs = (f.elapsedMs / 1000).toFixed(1);
     console.log(chalk.white(`  ${path.basename(f.path)}   ${f.count.toLocaleString('en-US')} rows   ${fmtBytes(bytes)}   ${secs}s`));
   }
-  console.log(chalk.gray('   (config with session cookies, and the operational checkpoints author_scrape_failures / browser_scrape / list_scrapes / list_walk, intentionally excluded)'));
+  console.log(chalk.gray('   (config with session cookies, and the operational checkpoints author_scrape_failures / browser_scrape / list_scrapes / list_walk / list_sitemap_snapshots / list_checks / list_check_events, intentionally excluded)'));
 }

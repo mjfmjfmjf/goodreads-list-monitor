@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { computeTagCoverage, SHELF_HARVEST_BOOK_CAP } from './tagCoverage.ts';
+import {
+  computeTagCoverage,
+  createTagCellFormatter,
+  isolateRtl,
+  SHELF_HARVEST_BOOK_CAP,
+  terminalDisplayWidth,
+} from './tagCoverage.ts';
 import type { TagBookRow } from './storage.ts';
 
 const row = (tag: string, book: string): TagBookRow => ({
@@ -60,6 +66,17 @@ describe('computeTagCoverage', () => {
     expect(hist.totalBooks).toBe(0);
   });
 
+  it('accepts a lazy iterable (streamed tag_books rows)', () => {
+    function* stream(): Generator<TagBookRow> {
+      yield row('a', '1');
+      yield row('a', '2');
+      yield row('b', '3');
+    }
+    const hist = computeTagCoverage(stream(), 10);
+    expect(hist.rows.map(r => r.tag)).toEqual(['a', 'b']);
+    expect(hist.totalBooks).toBe(3);
+  });
+
   it('books column shows single-tag count, not raw tag size', () => {
     // tag a has 3 books {1,2,3}: 1 and 2 are also under b, only 3 is single -> singleCount=1
     // tag b has 4 books {1,2,4,5}: 4,5 are single, 1,2 shared -> singleCount=2
@@ -87,6 +104,33 @@ describe('computeTagCoverage', () => {
     expect(hist.rows[0].tag).toBe('b');
     expect(hist.rows[0].avgRatings).toBe(900);
     expect(hist.rows[1].tag).toBe('a');
+  });
+});
+
+describe('terminal tag-cell formatting', () => {
+  it('counts CJK/fullwidth characters as two columns', () => {
+    expect(terminalDisplayWidth('lts')).toBe(3);
+    expect(terminalDisplayWidth('日本語')).toBe(6);
+  });
+
+  it('leaves LTR tags untouched but isolates RTL tags with LRI/PDI', () => {
+    expect(isolateRtl('cryptozoology (genre)')).toBe('cryptozoology (genre)');
+    expect(isolateRtl('شعر')).toBe('\u2066شعر\u2069');
+    expect(isolateRtl('تاريخ')).toBe('\u2066تاريخ\u2069');
+  });
+
+  it('pads RTL and LTR tag cells to the same visible width', () => {
+    const format = createTagCellFormatter(['cryptozoology', 'شعر', 'lts'], new Set(['cryptozoology']));
+    const genreCell = format('cryptozoology');
+    const arabicCell = format('شعر');
+    const ltrCell = format('lts');
+    // Strip the invisible direction marks before comparing visible widths.
+    const visible = (s: string) => s.replace(/[\u2066\u2069]/g, '');
+    expect(terminalDisplayWidth(visible(genreCell))).toBe(terminalDisplayWidth(visible(arabicCell)));
+    expect(terminalDisplayWidth(visible(genreCell))).toBe(terminalDisplayWidth(visible(ltrCell)));
+    expect(genreCell).toContain('(genre)');
+    expect(arabicCell.startsWith('\u2066')).toBe(true);
+    expect(arabicCell.endsWith('\u2069')).toBe(false); // trailing padding stays outside the isolate
   });
 });
 

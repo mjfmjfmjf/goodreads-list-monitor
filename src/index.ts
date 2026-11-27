@@ -66,6 +66,7 @@ import { runAuthorOne, runAuthorOneFile } from './authorOne.ts';
 import { runAuthorSitemapMonitor } from './authorSitemapMonitor.ts';
 import { AUTHOR_SITEMAP_INDEX_URL } from './authorSitemap.ts';
 import { runListSitemapMonitor } from './listSitemapMonitor.ts';
+import { runListSitemapGapCheck } from './listSitemapGapCheck.ts';
 import { LIST_SITEMAP_INDEX_URL } from './listSitemap.ts';
 import { runAuthorDedupe } from './authorDedupe.ts';
 import { runBrowserBookScrape } from './browserBookScrape.ts';
@@ -75,6 +76,7 @@ import { runListTagWalker } from './listTagWalker.ts';
 import { runListPopularWalker } from './listPopularWalker.ts';
 import { runListTagBackfill } from './listTagBackfill.ts';
 import { runListMetaBackfill } from './listMetaBackfill.ts';
+import { runListBookBackfill, type ListBookBackfillOrder } from './listBookBackfill.ts';
 import { runListTagStats } from './listTagStats.ts';
 import { runListTags } from './listTags.ts';
 import { runNextTagWalk } from './nextTagWalk.ts';
@@ -968,6 +970,32 @@ Examples:
   });
 
 program
+  .command('list-sitemap-gap-check')
+  .description('Politely re-read page 1 of lists missing from the latest complete Goodreads list sitemap, recording each outcome so only reachable, non-flaky gaps reach the static report.')
+  .option('--dryRun', 'Show the candidate queue only: no page reads and no outcome writes')
+  .option('--snapshot <date>', 'Pin a sitemap snapshot by DATE(index_lastmod), e.g. 2026-11-14')
+  .option('--allowIncomplete', 'Allow checking against an in-progress snapshot (default: latest complete only)')
+  .option('--limit <number>', 'Max lists to check this run (0 = all, resumable via --after)', '0')
+  .option('--after <listId>', 'Resume after this list id (keyset cursor)')
+  .option('--maxMinutes <number>', 'Stop after this many minutes; progress is saved (0 = no limit)', '0')
+  .option('--maxRecentErrors <number>', 'Skip lists with more than this many failures in the trailing window (0 = no filter)', '3')
+  .option('--recentErrorWindowDays <number>', 'Trailing window for --maxRecentErrors', '30')
+  .addHelpText('after', `
+Examples:
+  $ ./listSitemapGapCheck.sh --dryRun --limit 20
+  $ ./listSitemapGapCheck.sh --limit 100 --maxMinutes 30
+  $ ./listSitemapGapCheck.sh --snapshot 2026-11-14 --after 12345678
+  $ npm run list-sitemap-gap-check -- --dryRun`)
+  .action(async (options) => {
+    try {
+      await runListSitemapGapCheck(options);
+    } catch (error) {
+      console.error(chalk.red.bold('List sitemap gap check failed:'), (error as any).message);
+      process.exitCode = 1;
+    }
+  });
+
+program
   .command('author-dedupe')
   .description('Merge duplicate author rows that share an id under different name variants (mangled spacing, role suffixes) and un-mangle remaining names. Dry run unless --apply')
   .addHelpText('after', `
@@ -1242,7 +1270,9 @@ earliest first_scraped. One request per list captures the whole header + tag
 sidebar (both repeat on every page), and list_scrapes is deliberately left
 untouched so this is not mistaken for a book crawl. A 404/410 list is marked
 meta_missing and skipped (not retried next run); every list is paced, including
-failures. Only a connectivity outage or Goodreads throttling stops the run.`)
+failures. Every accepted read refreshes last_seen; a changed book/voter/like/created/
+creator value also bumps num_changed and sets last_changed. Only a connectivity
+outage or Goodreads throttling stops the run.`)
   .option('--limit <number>', 'Stop after this many lists (default: the whole queue)')
   .option('--dryRun', 'Show the queue but fetch nothing')
   .action(async (options) => {
@@ -1253,6 +1283,46 @@ failures. Only a connectivity outage or Goodreads throttling stops the run.`)
       });
     } catch (error) {
       console.error(chalk.red.bold('Failed to run list metadata backfill:'), (error as any).message);
+    }
+  });
+
+program
+  .command('list-book-backfill')
+  .description('Walk whole Goodreads list pages for every known list that has not been reconciled recently, populating the list/book xref. Paced, resumable, and page-1 metadata/tags are refreshed as part of each walk; no book-detail fetches. Reconciles absences only on a natural end or Goodreads 100-page cap.')
+  .addHelpText('after', `
+Examples:
+  $ ./listBookBackfill.sh --dryRun                    # show the queue, read nothing
+  $ ./listBookBackfill.sh --only-walked --limit 100   # rollout: browser-walked lists first
+  $ ./listBookBackfill.sh --order size --limit 500    # largest lists first
+  $ ./listBookBackfill.sh --fresh-days 60 --limit 500 # skip lists reconciled in the last 60 days
+Candidates are the union of list_meta/list_scrapes/lists/list_tags/list_walk/
+list_sitemap_lists, minus ids reconciled within --fresh-days (default 30) and
+ids marked gone in the trailing 30 days. Default order is earliest discovery;
+--order also accepts id, size, and stale. --max-pages defaults to 100. A user cap
+never reconciles; a Goodreads 100-page cap reconciles the reachable span and sets
+reachable_capped. Inter-page and inter-list waits are configurable with
+GOODREADS_LIST_BOOK_BACKFILL_PAGE_DELAY_MS and GOODREADS_LIST_BOOK_BACKFILL_DELAY_MS
+("min,max" milliseconds, default 1000,2000). A throttle stops the run with
+progress saved; do not run alongside other heavy crawlers.`)
+  .option('--limit <number>', 'Stop after this many lists (default: the whole queue)')
+  .option('--max-pages <number>', 'Maximum pages per list (default: 100, Goodreads cap)')
+  .option('--fresh-days <number>', 'Skip lists reconciled within this many days (default: 30)')
+  .option('--only-walked', 'Restrict candidates to ids present in list_walk')
+  .option('--order <order>', 'Candidate order: discovery (default), id, size, or stale')
+  .option('--dryRun', 'Show the queue but fetch nothing')
+  .action(async (options) => {
+    try {
+      await runListBookBackfill({
+        limit: options.limit !== undefined ? parseInt(options.limit, 10) : undefined,
+        maxPages: options.maxPages !== undefined ? parseInt(options.maxPages, 10) : undefined,
+        freshDays: options.freshDays !== undefined ? parseInt(options.freshDays, 10) : undefined,
+        onlyWalked: !!options.onlyWalked,
+        order: options.order as ListBookBackfillOrder | undefined,
+        dryRun: !!options.dryRun,
+      });
+    } catch (error) {
+      console.error(chalk.red.bold('Failed to run list book backfill:'), (error as any).message);
+      process.exitCode = 1;
     }
   });
 
@@ -1739,11 +1809,16 @@ program
   .command('publish-site')
   .description('Render static HTML reports from the local database (default output: ./publish)')
   .option('--out <dir>', 'Output directory', 'publish')
-  .option('--limit <number>', 'Rows per report', '1000')
+  .option('--limit <number>', 'Rows per report (default 1000; list reports default 2000)')
+  .option(
+    '--site-base-url <url>',
+    'Public site root for canonical tags and sitemap.xml (default https://philmcrew.com/goodreads_zeitgeist; GOODREADS_SITE_BASE_URL also works)',
+  )
   .addHelpText('after', `
 Examples:
   $ npm run publish-site
-  $ npm run publish-site -- --out /tmp/site --limit 100`)
+  $ npm run publish-site -- --out /tmp/site --limit 100
+  $ npm run publish-site -- --site-base-url https://example.test/goodreads_zeitgeist`)
   .action(async (options) => {
     try {
       await runPublishSite(options);
@@ -1962,7 +2037,7 @@ Examples:
 
 program
   .command('import-data')
-  .description('Import library-data from the sanitized CSV+gzip files produced by export-data (books, authors, author_slugs, tag_books, genres, genre_tag_xref, list_tags, list_tag_walk_history, list_meta, book_page, tag_stats, shelf_tag_directory, lists, popular_by_date_book, tag_tail_scrapes, tag_tail_monitor_state). Merges fill-blank-only per field with genre/tag union and never replaces good data with bad (book_page keeps newest scrape metrics but never erases nonblank page facts, popular_by_date_book keeps newest rank/stats but preserves existing title/work_id, shelf_tag_directory keeps the newest scrape per row; lists seen_book_ids are union-merged up to 200,000 ids with drops reported; list_tags keep from_sidebar/from_directory provenance; author_slugs never move first_seen/last_seen backwards; list_tag_walk_history keeps the earliest first_walked and latest last_walked). Config, browser_scrape, author_scrape_failures, list_scrapes, list_walk, and the legacy list_tag_walks are not exported and not imported. Updates the schema automatically (current spec).')
+  .description('Import library-data from the sanitized CSV+gzip files produced by export-data (books, authors, author_slugs, tag_books, genres, genre_tag_xref, list_tags, list_tag_walk_history, list_books, list_meta, list_sitemap_lists, book_page, tag_stats, shelf_tag_directory, lists, popular_by_date_book, tag_tail_scrapes, tag_tail_monitor_state). Merges fill-blank-only per field with genre/tag union and never replaces good data with bad (book_page keeps newest scrape metrics but never erases nonblank page facts, popular_by_date_book keeps newest rank/stats but preserves existing title/work_id, shelf_tag_directory keeps the newest scrape per row; lists seen_book_ids are union-merged up to 200,000 ids with drops reported; list_tags keep from_sidebar/from_directory provenance; list_books keeps earliest first_seen, latest last_seen, newest-sighting-only metrics and the first gone_at; list_meta keeps earliest first_seen, latest last_seen/last_changed and highest num_changed; author_slugs never move first_seen/last_seen backwards; list_tag_walk_history keeps the earliest first_walked and latest last_walked; list_sitemap_lists keeps the earliest first_sitemap_date, latest last_sitemap_date and newest last_sitemap_lastmod). Config, browser_scrape, author_scrape_failures, list_scrapes, list_walk, the legacy list_tag_walks, and the operational list-sitemap snapshot/check ledgers are not exported and not imported. Updates the schema automatically (current spec).')
   .option('--books <file>', 'Path to the books .csv.gz file')
   .option('--authors <file>', 'Path to the authors .csv.gz file')
   .option('--authorSlugs <file>', 'Path to the author_slugs .csv.gz file (slug-history ledger; first_seen keeps earliest, last_seen keeps latest)')
@@ -1975,7 +2050,9 @@ program
   .option('--lists <file>', 'Path to the lists .csv.gz file (list discovery/ingest state; seen_book_ids unioned up to 200,000 ids)')
   .option('--listTags <file>', 'Path to the list_tags .csv.gz file (unified list-tag xref; from_sidebar/from_directory provenance preserved)')
   .option('--listTagWalkHistory <file>', 'Path to the list_tag_walk_history .csv.gz file (walk-history ledger; earliest first_walked, latest last_walked, larger num_walks/num_lists)')
-  .option('--listMeta <file>', 'Path to the list_meta .csv.gz file (per-list header metadata; counts fill blank, created/creator fill blank, earliest first_seen / latest last_seen)')
+  .option('--listMeta <file>', 'Path to the list_meta .csv.gz file (per-list header metadata; counts fill blank, created/creator fill blank, earliest first_seen, latest last_seen/last_changed, highest num_changed)')
+  .option('--listBooks <file>', 'Path to the list_books .csv.gz file (list membership; earliest first_seen, latest last_seen, newer-sighting-only votes/score/position/rank, first gone_at cleared only by a newer reappearance)')
+  .option('--listSitemapLists <file>', 'Path to the list_sitemap_lists .csv.gz file (per-list sitemap membership; earliest first_sitemap_date, latest last_sitemap_date, newest last_sitemap_lastmod)')
   .option('--popularByDate <file>', 'Path to the popular_by_date_book .csv.gz file (rank snapshots; newest scraped_at wins for rank/stats, title/work_id fill blank only)')
   .option('--tagTails <file>', 'Path to the tag_tail_scrapes .csv.gz file (tag-recent-monitor progress; newest last_scraped wins)')
   .option('--tagTailState <file>', 'Path to the tag_tail_monitor_state .csv.gz file (in-flight monitor run state)')
@@ -1990,7 +2067,7 @@ Examples:
   .action(async (options) => {
     try {
       const policy = options.ratingPolicy === 'update' ? 'update' : 'keep';
-      const files = [options.books, options.authors, options.authorSlugs, options.tagBooks, options.genres, options.xref, options.bookPage, options.tagStats, options.shelfTagDirectory, options.lists, options.listTags, options.listTagWalkHistory, options.listMeta, options.popularByDate, options.tagTails, options.tagTailState].filter(Boolean);
+      const files = [options.books, options.authors, options.authorSlugs, options.tagBooks, options.genres, options.xref, options.bookPage, options.tagStats, options.shelfTagDirectory, options.lists, options.listTags, options.listTagWalkHistory, options.listMeta, options.listBooks, options.listSitemapLists, options.popularByDate, options.tagTails, options.tagTailState].filter(Boolean);
       for (const f of files) {
         printAnalysis(await analyzeCsv(f));
       }
@@ -2008,6 +2085,8 @@ Examples:
         listTagsFile: options.listTags,
         listTagWalkHistoryFile: options.listTagWalkHistory,
         listMetaFile: options.listMeta,
+        listBooksFile: options.listBooks,
+        listSitemapListsFile: options.listSitemapLists,
         popularByDateFile: options.popularByDate,
         tagTailsFile: options.tagTails,
         tagTailStateFile: options.tagTailState,

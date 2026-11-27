@@ -719,6 +719,51 @@ export async function renderSections(sections: Section[], ctx: SectionContext): 
   console.log('');
 }
 
+export interface LiveReadMergeResult {
+  added: number;
+  updated: number;
+}
+
+// Applies live review-list rows to the cached library. A live row wins when
+// the shelf or Date Read changed (re-reads, to-read/currently-reading → read);
+// publisher is kept from the cache because the review-list has no such column.
+export function mergeLiveReads(library: LibraryExport, liveEntries: LibraryEntry[]): LiveReadMergeResult {
+  const indexById = new Map<string, number>();
+  library.entries.forEach((entry, i) => {
+    if (!indexById.has(entry.id)) indexById.set(entry.id, i);
+  });
+
+  const seenLiveIds = new Set<string>();
+  let added = 0;
+  let updated = 0;
+
+  for (const live of liveEntries) {
+    if (seenLiveIds.has(live.id)) continue;
+    seenLiveIds.add(live.id);
+
+    const index = indexById.get(live.id);
+    if (index === undefined) {
+      indexById.set(live.id, library.entries.length);
+      library.entries.push(live);
+      library.reviewedById.add(live.id);
+      added++;
+      continue;
+    }
+
+    const existing = library.entries[index];
+    if (existing.shelf === 'read' && existing.dateRead === live.dateRead) continue;
+    library.entries[index] = {
+      ...existing,
+      ...live,
+      publisher: live.publisher || existing.publisher
+    };
+    library.reviewedById.add(live.id);
+    updated++;
+  }
+
+  return { added, updated };
+}
+
 export async function runYearInBooks(options: YearInBooksOptions = {}): Promise<void> {
   let year = options.year || '';
   let library: LibraryExport;
@@ -759,13 +804,15 @@ export async function runYearInBooks(options: YearInBooksOptions = {}): Promise<
     if (options.live && year === String(new Date().getFullYear())) {
       const sync = await maybeSyncLiveReads(library, year);
       if (sync && sync.entries.length > 0) {
-        const known = new Set(library.entries.map(e => e.id));
-        const merged = sync.entries.filter(e => !known.has(e.id));
-        if (merged.length > 0) {
+        const { added, updated } = mergeLiveReads(library, sync.entries);
+        const changes = [
+          added > 0 ? `${added} new` : '',
+          updated > 0 ? `${updated} updated` : ''
+        ].filter(Boolean).join(' + ');
+        if (changes) {
           const liveNote = chalk.green(
-            `\n   ✳️  Live review-list sync: +${merged.length} book${merged.length === 1 ? '' : 's'} read since your last CSV export (${sync.pagesFetched} page${sync.pagesFetched === 1 ? '' : 's'} walked; ${sync.stoppedReason === 'caught-up' ? 'caught up' : sync.stoppedReason}).`
+            `\n   ✳️  Live review-list sync: ${changes} since your last CSV export (${sync.pagesFetched} page${sync.pagesFetched === 1 ? '' : 's'} walked; ${sync.stoppedReason === 'caught-up' ? 'caught up' : sync.stoppedReason}).`
           );
-          library.entries.push(...merged);
           console.log(liveNote);
         }
       } else if (sync) {

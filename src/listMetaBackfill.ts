@@ -4,6 +4,7 @@ import { getDb } from './db.ts';
 import { loadConfig, upsertListMeta, upsertListTags } from './storage.ts';
 import { USER_AGENT, parseListMeta, parseListTags } from './scraper.ts';
 import { delay, fetchWithRetry, httpCallInfo, isConnectivityError, withConnectivityProbe } from './utils.ts';
+import { recordListCheck } from './listChecks.ts';
 
 const LIST_FETCH_TIMEOUT = 30000;
 
@@ -77,7 +78,7 @@ export function selectListsMissingMeta(): string[] {
   return rows.map((row) => row.list_id).filter((id) => !!id);
 }
 
-async function fetchListPageOnce(listId: string, cookie: string | undefined): Promise<string> {
+export async function fetchListPageOnce(listId: string, cookie: string | undefined): Promise<string> {
   const listPath = listId.includes('/') ? listId : `show/${listId}`;
   const url = `https://www.goodreads.com/list/${listPath}?page=1`;
   const headers: Record<string, string> = { 'User-Agent': USER_AGENT };
@@ -93,7 +94,7 @@ async function fetchListPageOnce(listId: string, cookie: string | undefined): Pr
 // fetchWithRetry gives up on 403/429 immediately and on 202 after its bounded
 // backoff. All three mean Goodreads is throttling us, so abort the run instead
 // of marching the queue into the block.
-function isThrottleError(error: any): boolean {
+export function isThrottleError(error: any): boolean {
   const status = error?.response?.status;
   return (
     status === 202 ||
@@ -102,6 +103,11 @@ function isThrottleError(error: any): boolean {
     /throttl|202 \(accepted\)/i.test(String(error?.message ?? ''))
   );
 }
+
+const errorMessageForCheck = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.slice(0, 500);
+};
 
 function hasAnyMeta(meta: ReturnType<typeof parseListMeta>): boolean {
   return (
@@ -203,6 +209,10 @@ export async function runListMetaBackfill(
     } catch (error: any) {
       if (isConnectivityError(error)) throw error;
       if (isThrottleError(error)) {
+        recordListCheck({
+          listId, source: 'list_meta_backfill', outcome: 'throttled',
+          httpStatus: error?.response?.status, error: errorMessageForCheck(error),
+        });
         console.log(
           chalk.red.bold(
             `\n   🛑 Goodreads throttled on list ${listId} — stopping. Progress is saved; re-run later to continue.`,
@@ -217,11 +227,20 @@ export async function runListMetaBackfill(
       if (status === 404 || status === 410) {
         try {
           upsertListMeta(listId, { metaMissing: true });
+          recordListCheck({
+            listId, source: 'list_meta_backfill', outcome: 'gone', httpStatus: status,
+          });
         } catch (writeError: any) {
           console.log(
             chalk.gray(`   ⏭  [${i + 1}/${queue.length}] list ${listId} — could not mark dead: ${writeError?.message ?? writeError}`),
           );
         }
+      }
+      if (status !== 404 && status !== 410) {
+        recordListCheck({
+          listId, source: 'list_meta_backfill', outcome: 'error',
+          httpStatus: status, error: errorMessageForCheck(error),
+        });
       }
       failed++;
       console.log(
@@ -239,6 +258,10 @@ export async function runListMetaBackfill(
       upsertListMeta(listId, meta);
       if (tags.length > 0) upsertListTags(listId, tags);
     } catch (error: any) {
+      recordListCheck({
+        listId, source: 'list_meta_backfill', outcome: 'error',
+        error: errorMessageForCheck(error),
+      });
       failed++;
       console.log(
         chalk.gray(`   ⏭  [${i + 1}/${queue.length}] list ${listId} — write failed: ${error?.message ?? error}`),
@@ -250,6 +273,7 @@ export async function runListMetaBackfill(
     const elapsedMs = Date.now() - started;
     const hasMeta = hasAnyMeta(meta);
     if (hasMeta) {
+      recordListCheck({ listId, source: 'list_meta_backfill', outcome: 'ok' });
       if (existed) filled++;
       else added++;
       tagsFound += tags.length;
@@ -274,7 +298,15 @@ export async function runListMetaBackfill(
       // lists explicitly when the page states "This is a static list."
       try {
         upsertListMeta(listId, { metaMissing: true, isStatic: meta.isStatic });
+        recordListCheck({
+          listId, source: 'list_meta_backfill', outcome: 'error',
+          error: meta.isStatic ? 'static list: no parseable metadata' : 'no parseable metadata',
+        });
       } catch (error: any) {
+        recordListCheck({
+          listId, source: 'list_meta_backfill', outcome: 'error',
+          error: errorMessageForCheck(error),
+        });
         failed++;
         console.log(
           chalk.gray(`   ⏭  [${i + 1}/${queue.length}] list ${listId} — write failed: ${error?.message ?? error}`),

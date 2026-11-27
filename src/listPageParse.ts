@@ -1,4 +1,10 @@
 import { cleanScrapedText } from './scraper.ts';
+import { parseListPagination } from './listPagination.ts';
+import { parseListTitle } from './listPageTitle.ts';
+
+export { parseListPagination } from './listPagination.ts';
+export { parseListTitle } from './listPageTitle.ts';
+export type { ListPaginationResult } from './listPagination.ts';
 
 export interface ChainLink {
   listId: string;
@@ -7,9 +13,15 @@ export interface ChainLink {
 }
 
 export interface ListBook {
+  // 1-based counted row ordinal on THIS page. This is deliberately not the
+  // displayed td.number: on tied-score lists that is a competition rank with
+  // gaps and shared values. Callers globalize it as (page-1)*100 + position.
   position: number;
   bookId: string;
   title: string;
+  votes?: number;
+  score?: number;
+  reportedRank?: number;
 }
 
 export interface ParsedListPage {
@@ -46,33 +58,22 @@ export function parseListBooks(html: string): ListBook[] {
   const books: ListBook[] = [];
   for (const row of rows) {
     if (!/itemscope/.test(row)) continue;
-    const pos = row.match(/class="number">\s*(\d+)\s*<\/td>/);
     const id = row.match(/\/book\/show\/(\d+)/);
     const title = row.match(/itemprop="name"[^>]*>\s*([^<]+?)\s*<\/span>/);
     if (!id) continue;
+    const rank = row.match(/class="number">\s*(\d[\d,]*)\s*<\/td>/);
+    const votes = row.match(/(\d[\d,]*)\s+(?:people|person)\s+voted/i);
+    const score = row.match(/score:\s*(\d[\d,]*)/i);
     books.push({
-      position: pos ? parseInt(pos[1], 10) : 0,
+      position: books.length + 1,
       bookId: id[1],
       title: title ? title[1].trim() : 'Unknown Title',
+      votes: votes ? parseInt(votes[1].replace(/,/g, ''), 10) : undefined,
+      score: score ? parseInt(score[1].replace(/,/g, ''), 10) : undefined,
+      reportedRank: rank ? parseInt(rank[1].replace(/,/g, ''), 10) : undefined,
     });
   }
   return books;
-}
-
-export function parseListTitle(html: string): string {
-  const title = html.match(/<title>([^<]*)<\/title>/);
-  if (!title) return 'Unknown List';
-  return title[1].replace(/\s*\| Goodreads\s*$/, '').replace(/\s*\(\d[\d,]* books\)\s*$/, '').trim();
-}
-
-export function parseListPagination(html: string): { hasNextPage: boolean; nextPageHref?: string } {
-  const region = html.match(/<div class="pagination">[\s\S]*?<\/div>/);
-  if (!region) return { hasNextPage: false };
-  const block = region[0];
-  if (/\bprevious_page disabled\b/.test(block) && !/next_page/.test(block)) return { hasNextPage: false };
-  const next = block.match(/<a[^>]*class="[^"]*\bnext_page\b[^"]*"[^>]*href="([^"]+)"/);
-  if (next) return { hasNextPage: true, nextPageHref: next[1] };
-  return { hasNextPage: /<a[^>]*rel="next"/.test(block) };
 }
 
 // The description's "Lists for all books by Number of Ratings:" section is a

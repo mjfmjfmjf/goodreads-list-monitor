@@ -8,7 +8,9 @@ import {
   splitCsvLine, decodeBookRow, decodeAuthorRow, mergeBook, mergeAuthor, mergeTags,
   decodeTagBookRow, decodeGenreRow, decodeXrefRow, decodeBookPageRow, decodeTagStatsRow, decodeListRow, mergeSeenIds,
   parseCsvRecords, decodePopularByDateRow, decodeTagTailRow, decodeTagTailStateRow,
-  decodeShelfTagDirectoryRow, importShelfTagDirectoryFile, importBookPagesFile, importPopularByDateFile, ImportCounts,
+  decodeShelfTagDirectoryRow, importShelfTagDirectoryFile, importBookPagesFile, importPopularByDateFile,
+  decodeListMetaRow, importListMetaFile,
+  decodeListSitemapListRow, importListSitemapListsFile, ImportCounts,
 } from './importData.ts';
 
 describe('parseCsvRecords', () => {
@@ -415,6 +417,202 @@ describe('importPopularByDateFile merge', () => {
     expect(row.title).toBe('Real Title');
     expect(row.work_id).toBe('w9');
     db.close();
+  });
+});
+
+const listMetaHeaders = [
+  'list_id', 'num_books', 'num_voters', 'created_at', 'created_at_raw', 'creator_id', 'creator_name',
+  'num_likes', 'meta_missing', 'is_static', 'num_changed', 'last_changed', 'first_seen', 'last_seen',
+];
+
+function makeListMetaDb(): InstanceType<typeof Database> {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE list_meta (
+    list_id TEXT PRIMARY KEY, num_books INTEGER, num_voters INTEGER, created_at TEXT, created_at_raw TEXT,
+    creator_id TEXT, creator_name TEXT, num_likes INTEGER, meta_missing INTEGER NOT NULL DEFAULT 0,
+    is_static INTEGER NOT NULL DEFAULT 0, num_changed INTEGER NOT NULL DEFAULT 0, last_changed TEXT,
+    first_seen TEXT NOT NULL, last_seen TEXT NOT NULL)`);
+  return db;
+}
+
+function writeListMetaGz(values: Record<string, string>[]): string {
+  const csv = [listMetaHeaders.join(','), ...values.map((v) => listMetaHeaders.map((h) => csvField(v[h] ?? '')).join(','))].join('\n') + '\n';
+  const dir = mkdtempSync(join(tmpdir(), 'import-listmeta-'));
+  const file = join(dir, 'list_meta.csv.gz');
+  writeFileSync(file, gzipSync(Buffer.from(csv, 'utf8')));
+  return file;
+}
+
+const lmCounts = (): ImportCounts => ({
+  listMetaInserted: 0, listMetaUpdated: 0,
+} as unknown as ImportCounts);
+
+describe('decodeListMetaRow', () => {
+  it('decodes the change-ledger fields', () => {
+    const row = decodeListMetaRow(listMetaHeaders, [
+      'l1', '100', '10', '2013-05-01', 'May 1st, 2013', '42', 'Jane', '5', '0', '0',
+      '7', '2026-11-02T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-03T00:00:00Z',
+    ]);
+    expect(row).toMatchObject({
+      listId: 'l1', numChanged: 7, lastChanged: '2026-11-02T00:00:00Z',
+      firstSeen: '2026-11-01T00:00:00Z', lastSeen: '2026-11-03T00:00:00Z',
+    });
+  });
+
+  it('returns null when list_id is missing', () => {
+    expect(decodeListMetaRow(listMetaHeaders, [
+      '', '100', '10', '', '', '', '', '', '0', '0', '0', '', '', '',
+    ])).toBeNull();
+  });
+});
+
+describe('importListMetaFile change ledger', () => {
+  it('restores num_changed/last_changed on a new row', async () => {
+    const db = makeListMetaDb();
+    const file = writeListMetaGz([{
+      list_id: 'l1', num_books: '100', num_changed: '3',
+      last_changed: '2026-11-02T00:00:00Z', first_seen: '2026-11-01T00:00:00Z', last_seen: '2026-11-03T00:00:00Z',
+    }]);
+    const counts = lmCounts();
+    await importListMetaFile(db, file, counts);
+
+    const row = db.prepare('SELECT * FROM list_meta WHERE list_id=?').get('l1') as any;
+    expect(row.num_changed).toBe(3);
+    expect(row.last_changed).toBe('2026-11-02T00:00:00Z');
+    expect(counts.listMetaInserted).toBe(1);
+    db.close();
+  });
+
+  it('keeps the highest count and newest change time, never summing or moving backwards', async () => {
+    const db = makeListMetaDb();
+    db.prepare(`INSERT INTO list_meta
+      (list_id, num_books, num_changed, last_changed, first_seen, last_seen)
+      VALUES ('l1', 100, 5, '2026-11-04T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-05T00:00:00Z')`).run();
+    const file = writeListMetaGz([{
+      list_id: 'l1', num_books: '100', num_changed: '3',
+      last_changed: '2026-11-02T00:00:00Z', first_seen: '2026-11-01T00:00:00Z', last_seen: '2026-11-06T00:00:00Z',
+    }]);
+    const counts = lmCounts();
+    await importListMetaFile(db, file, counts);
+
+    const row = db.prepare('SELECT * FROM list_meta WHERE list_id=?').get('l1') as any;
+    expect(row.num_changed).toBe(5);
+    expect(row.last_changed).toBe('2026-11-04T00:00:00Z');
+    expect(row.last_seen).toBe('2026-11-06T00:00:00Z');
+    expect(counts.listMetaUpdated).toBe(1);
+    db.close();
+  });
+});
+
+const listSitemapHeaders = ['list_id', 'first_sitemap_date', 'last_sitemap_date', 'last_sitemap_lastmod'];
+
+function makeListSitemapListsDb(): InstanceType<typeof Database> {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE list_sitemap_lists (
+    list_id TEXT PRIMARY KEY, first_sitemap_date TEXT NOT NULL,
+    last_sitemap_date TEXT NOT NULL, last_sitemap_lastmod TEXT)`);
+  return db;
+}
+
+function writeListSitemapListsGz(values: Record<string, string>[]): string {
+  const csv = [listSitemapHeaders.join(','), ...values.map((v) => listSitemapHeaders.map((h) => csvField(v[h] ?? '')).join(','))].join('\n') + '\n';
+  const dir = mkdtempSync(join(tmpdir(), 'import-list-sitemap-'));
+  const file = join(dir, 'list_sitemap_lists.csv.gz');
+  writeFileSync(file, gzipSync(Buffer.from(csv, 'utf8')));
+  return file;
+}
+
+const slCounts = (): ImportCounts => ({
+  listSitemapListsInserted: 0, listSitemapListsUpdated: 0,
+} as unknown as ImportCounts);
+
+describe('decodeListSitemapListRow', () => {
+  it('decodes the raw sitemap ledger strings', () => {
+    expect(decodeListSitemapListRow(listSitemapHeaders, [
+      'l1', '2026-11-14', '2026-11-21', '2026-11-21T12:00:00+02:00',
+    ])).toEqual({
+      listId: 'l1', firstSitemapDate: '2026-11-14', lastSitemapDate: '2026-11-21',
+      lastSitemapLastmod: '2026-11-21T12:00:00+02:00',
+    });
+    expect(decodeListSitemapListRow(listSitemapHeaders, ['l1', '2026-11-14', '2026-11-21', null]))
+      .toMatchObject({ lastSitemapLastmod: undefined });
+  });
+
+  it('returns null when the primary key or required stamps are missing/unparseable', () => {
+    expect(decodeListSitemapListRow(listSitemapHeaders, [null, '2026-11-14', '2026-11-21', null])).toBeNull();
+    expect(decodeListSitemapListRow(listSitemapHeaders, ['l1', '', '2026-11-21', null])).toBeNull();
+    expect(decodeListSitemapListRow(listSitemapHeaders, ['l1', '2026-11-14', null, null])).toBeNull();
+    expect(decodeListSitemapListRow(listSitemapHeaders, ['l1', 'not-a-date', '2026-11-21', null])).toBeNull();
+  });
+});
+
+describe('importListSitemapListsFile monotonic ledger', () => {
+  it('keeps earliest/latest/newest by timestamp and never moves backwards on replay', async () => {
+    const db = makeListSitemapListsDb();
+    try {
+      db.prepare(`INSERT INTO list_sitemap_lists
+        (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+        VALUES ('l1', '2026-11-20T11:00:00Z', '2026-11-21T11:00:00Z', '2026-11-21T10:00:00Z')`).run();
+
+      // 12:00+02:00 is 10:00Z: lexically LATER than 11:00Z but chronologically
+      // EARLIER, so a string sort would get first/lastmod backwards.
+      const file = writeListSitemapListsGz([{
+        list_id: 'l1',
+        first_sitemap_date: '2026-11-20T12:00:00+02:00',
+        last_sitemap_date: '2026-11-21T12:00:00+02:00',
+        last_sitemap_lastmod: '2026-11-21T13:00:00+02:00',
+      }]);
+      const counts = slCounts();
+      await importListSitemapListsFile(db, file, counts);
+
+      const row = db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('l1') as any;
+      expect(row.first_sitemap_date).toBe('2026-11-20T12:00:00+02:00'); // earliest timestamp, raw string kept
+      expect(row.last_sitemap_date).toBe('2026-11-21T11:00:00Z'); // older incoming last ignored
+      expect(row.last_sitemap_lastmod).toBe('2026-11-21T13:00:00+02:00'); // newest timestamp, raw string kept
+      expect(counts.listSitemapListsUpdated).toBe(1);
+
+      // Replaying an older export (and then the same newer file) is a no-op.
+      const older = writeListSitemapListsGz([{
+        list_id: 'l1',
+        first_sitemap_date: '2026-11-21T00:00:00Z',
+        last_sitemap_date: '2026-11-20T00:00:00Z',
+        last_sitemap_lastmod: '',
+      }]);
+      await importListSitemapListsFile(db, older, counts);
+      expect(db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('l1')).toEqual(row);
+      await importListSitemapListsFile(db, file, counts);
+      expect(db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('l1')).toEqual(row);
+      expect(counts.listSitemapListsUpdated).toBe(3);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('inserts a new row and fills a blank lastmod without re-stamping first', async () => {
+    const db = makeListSitemapListsDb();
+    try {
+      const first = writeListSitemapListsGz([{
+        list_id: 'l2', first_sitemap_date: '2026-11-14', last_sitemap_date: '2026-11-21', last_sitemap_lastmod: '',
+      }]);
+      const counts = slCounts();
+      await importListSitemapListsFile(db, first, counts);
+      expect(counts.listSitemapListsInserted).toBe(1);
+      let row = db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('l2') as any;
+      expect(row.last_sitemap_lastmod).toBeNull();
+
+      const later = writeListSitemapListsGz([{
+        list_id: 'l2', first_sitemap_date: '2026-11-15', last_sitemap_date: '2026-11-20',
+        last_sitemap_lastmod: '2026-11-21T09:00:00Z',
+      }]);
+      await importListSitemapListsFile(db, later, counts);
+      row = db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('l2') as any;
+      expect(row.first_sitemap_date).toBe('2026-11-14');
+      expect(row.last_sitemap_date).toBe('2026-11-21');
+      expect(row.last_sitemap_lastmod).toBe('2026-11-21T09:00:00Z');
+      expect(counts.listSitemapListsUpdated).toBe(1);
+    } finally {
+      db.close();
+    }
   });
 });
 

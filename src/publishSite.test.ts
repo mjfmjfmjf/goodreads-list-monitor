@@ -13,7 +13,11 @@ import { closeDb, getDb } from './db.ts';
 import { loadBooksAddedBuckets } from './booksAddedHistogram.ts';
 import { loadAuthorArrivalBuckets } from './authorArrivalHistogram.ts';
 import {
+  ABOUT_REPORT,
   AUTHOR_REPORTS,
+  AUTHOR_SORT_ATTRIBUTES,
+  AUTHOR_SORT_SCRIPT,
+  CREATOR_REPORT,
   AVG_RATING_HISTOGRAM_REPORTS,
   AVG_RATING_HISTOGRAM_STEPS,
   BOOKS_ADDED_DAYS,
@@ -21,18 +25,51 @@ import {
   BOOK_METRIC_SORT_ATTRIBUTES,
   BOOK_METRIC_SORT_SCRIPT,
   BOOK_SCOPES,
+  ALL_BOOK_LIST_REPORTS,
+  BOOK_LIST_REPORTS,
+  BOOK_LIST_SORT_ATTRIBUTES,
+  BOOK_LIST_SORT_SCRIPT,
   DERIVED_REPORTS,
   GENRE_SORT_ATTRIBUTES,
   GENRE_SORT_SCRIPT,
+  DEFAULT_MAX_RECENT_ERRORS,
+  DEFAULT_RECENT_ERROR_WINDOW_DAYS,
+  DEFAULT_REPORT_LIMIT,
+  DEFAULT_SITE_BASE_URL,
+  GENRE_SIMILARITY_TAGS_REPORT,
   GENRE_STATS_REPORT,
+  LEGACY_BOOK_LIST_REPORTS,
+  LIST_BOOK_HISTOGRAM_BOUNDS,
+  LIST_BOOK_RATING_SPLIT,
+  LIST_BOOK_MIN_VOTERS,
+  LIST_BOOK_MIN_VOTES,
+  LIST_BOOK_POPULAR_MIN_BOOKS,
+  LIST_BOOK_POPULAR_MIN_LISTS,
+  LIST_BOOK_POPULAR_MIN_VOTERS,
+  LIST_BOOK_REPORT_LIMIT,
+  LIST_BOOK_TOP_RANK_PCT,
+  LIST_CREATOR_HISTOGRAM_BOUNDS,
   LIST_CREATOR_REPORT,
+  LIST_HISTOGRAMS_REPORT,
+  LIST_LIKE_HISTOGRAM_BOUNDS,
+  LIST_REPORT_LIMIT,
   LIST_REPORTS,
+  LIST_VOTER_HISTOGRAM_BOUNDS,
+  LIST_SITEMAP_GAP_REPORT,
+  LIST_SITEMAP_GAP_REPORT_LIMIT,
+  LIST_SITEMAP_GAP_SORT_SCRIPT,
+  LIST_UPDATED_REPORT,
+  LIST_UPDATED_REPORT_LIMIT,
+  LIST_UPDATED_SORT_ATTRIBUTES,
+  LIST_UPDATED_SORT_SCRIPT,
   LIST_SORT_ATTRIBUTES,
   LIST_SORT_SCRIPT,
   LIST_TAG_REPORT,
   PUBLISHER_REPORTS,
   STATIC_LISTS_REPORT,
   PUBLISHER_REPORT_LIMIT,
+  TAG_COVERAGE_REPORT,
+  TAG_COVERAGE_REPORT_LIMIT,
   TAG_DIRECTORY_REPORT,
   TAG_DIRECTORY_REPORT_LIMIT,
   TAG_BOOK_REPORTS,
@@ -41,6 +78,7 @@ import {
   TAG_BOOK_SORT_ATTRIBUTES,
   TAG_BOOK_SORT_SCRIPT,
   tagBookReportsByRanking,
+  truncateDescription,
   TOP_TAG_SORT_ATTRIBUTES,
   TOP_TAG_SORT_SCRIPT,
   TITLE_MIN_BOOKS,
@@ -48,53 +86,94 @@ import {
   TOP_RATED_YEAR_REPORTS,
   YEAR_REPORTS,
   aggregateListCreators,
+  buildListHistogram,
+  buildListHistogramBuckets,
+  buildListHistograms,
+  buildListYearHistogram,
   buildNav,
   buildPublicationYearSummary,
+  canonicalUrlForFile,
+  compactRatings,
   computeTitleStats,
   createAccumulators,
+  datasetDescription,
+  datasetVariablesFor,
   dedupeEnglishWorks,
+  deriveDescription,
+  describeHighestRatedYear,
+  describeScopeReport,
+  describeTopRatedYear,
+  describeWithLeaders,
   scanBooks,
   escapeHtml,
   formatGeneratedAt,
   parsePublishedYear,
   renderAuthorTable,
   renderAvgRatingHistogramPage,
+  renderBookListReportIntro,
+  renderBookListReportTable,
   renderDerivedTable,
   renderFieldCoveragePage,
   renderFirstWordTable,
+  renderGenreSimilarityTagsIntro,
+  renderGenreSimilarityTagsTable,
   renderGenreStatsTable,
   renderFrequencyPage,
   renderHistogram,
+  renderListHistogramsPage,
   renderListCreatorTable,
+  renderListSitemapGapTable,
   renderListTable,
+  renderListUpdatedTable,
   renderListTagTable,
   renderNav,
+  renderOverview,
   renderOverallRatingsHistogram,
   renderPage,
   renderPageCountPage,
   renderBooksAddedPage,
   renderAuthorsAddedPage,
+  renderDatasetJsonLd,
   renderPublicationYearsPage,
   renderPublisherTable,
   renderScopeToggle,
+  renderSitemap,
   renderTopBooks,
   renderTopRatedYearTable,
   renderYearTable,
+  resolvePositiveLimit,
+  resolveSiteBaseUrl,
   runPublishSite,
   scanBookPages,
   scanEnglishWorks,
+  loadBookListReportRows,
   loadFieldCoverageRows,
+  loadGenreSimilarityTags,
+  loadListBookReportSummary,
+  loadListSitemapGapRows,
+  loadListUpdatedRows,
   loadTagBookReports,
   loadTagBookReportsByTagCount,
+  loadTagCoverageReportRows,
   loadTopTagRows,
   renderTagBookIntro,
   renderTagBookTable,
+  renderTagCoverageIntro,
+  renderTagCoverageTable,
   renderTopTagIntro,
   renderTopTagTable,
   sortListRows,
   writeFileAtomic,
 } from './publishSite.ts';
-import type { BookScopeId, DerivedBook, DerivedReportId, ListRow, YearBook } from './publishSite.ts';
+import type {
+  BookScopeId,
+  DerivedBook,
+  DerivedReportId,
+  ListRow,
+  ListSitemapGapRow,
+  ListUpdatedRow,
+  YearBook,
+} from './publishSite.ts';
 import { REPORTED_TABLES } from './fieldCoverage.ts';
 import type { SelectedAuthor } from './authorTopStats.ts';
 import type { AuthorCacheEntry } from './storage.ts';
@@ -134,6 +213,39 @@ function listRow(over: Partial<ListRow> = {}): ListRow {
     creatorId: '9',
     creatorName: 'Creator',
     isStatic: false,
+    ...over,
+  };
+}
+
+function listUpdatedRow(over: Partial<ListUpdatedRow> = {}): ListUpdatedRow {
+  return {
+    listId: '1',
+    title: 'Updated List',
+    numBooks: 100,
+    numVoters: 10,
+    numLikes: 5,
+    createdAt: '2010-01-01',
+    creatorId: '1',
+    creatorName: 'Alice',
+    numChanged: 2,
+    lastChanged: '2026-11-21T00:00:00Z',
+    ...over,
+  };
+}
+
+function listSitemapGapRow(over: Partial<ListSitemapGapRow> = {}): ListSitemapGapRow {
+  return {
+    listId: '1',
+    title: 'Sitemap Gap List',
+    numBooks: 100,
+    numVoters: 10,
+    numLikes: 5,
+    createdAt: '2010-01-01',
+    creatorId: '1',
+    creatorName: 'Alice',
+    numChanged: 2,
+    lastSitemapDate: '2026-11-01',
+    lastVerifiedAt: '2026-11-29T00:00:00Z',
     ...over,
   };
 }
@@ -184,6 +296,40 @@ describe('static publish', () => {
     const bottom1k = AUTHOR_REPORTS.find((report) => report.id === 'author/bottom-authors-by-avg-rating-min-1k');
     expect(bottom1k?.minRatings).toBe(1000);
     expect(bottom1k?.direction).toBe('asc');
+  });
+
+  it('puts About this project and About the Creator at the top of the Overall nav', () => {
+    expect(ABOUT_REPORT).toMatchObject({
+      id: 'overall/about',
+      title: 'About this project',
+      navLabel: 'About this project',
+      href: 'about.html',
+    });
+    expect(CREATOR_REPORT).toMatchObject({
+      id: 'overall/creator',
+      title: 'About the Creator',
+      navLabel: 'About the Creator',
+      href: 'creator.html',
+    });
+    const nav = renderNav(buildNav(), ABOUT_REPORT.id, '../');
+    const overview = nav.indexOf('href="../index.html"');
+    const about = nav.indexOf('href="../about.html"');
+    const creator = nav.indexOf('href="../creator.html"');
+    const perField = nav.indexOf('href="../per-field.html"');
+    expect(overview).toBeGreaterThanOrEqual(0);
+    expect(about).toBeGreaterThan(overview);
+    expect(creator).toBeGreaterThan(about);
+    expect(perField).toBeGreaterThan(creator);
+    expect(nav).toContain('>About this project</a>');
+    expect(nav).toContain('>About the Creator</a>');
+    expect(nav).toContain('class="active"');
+  });
+
+  it('links the about page and accurate row caps from the overview', () => {
+    const html = renderOverview(buildNav(), 1_000, 2_000);
+    expect(html).toContain('<a href="about.html">About this project</a>');
+    expect(html).toContain('Up to 1,000 rows per report, or 2,000 for list reports.');
+    expect(renderOverview(buildNav(), 50)).toContain('Up to 50 rows per report.');
   });
 
   it('builds the expected publisher reports', () => {
@@ -329,6 +475,16 @@ describe('static publish', () => {
     expect(nav).toContain('>Top Tags</a>');
   });
 
+  it('defaults list reports to 2000 while other reports stay at 1000', () => {
+    expect(DEFAULT_REPORT_LIMIT).toBe(1000);
+    expect(LIST_REPORT_LIMIT).toBe(2000);
+    expect(resolvePositiveLimit(undefined, DEFAULT_REPORT_LIMIT)).toBe(1000);
+    expect(resolvePositiveLimit(undefined, LIST_REPORT_LIMIT)).toBe(2000);
+    expect(resolvePositiveLimit('10', LIST_REPORT_LIMIT)).toBe(10);
+    expect(resolvePositiveLimit('0', LIST_REPORT_LIMIT)).toBe(2000);
+    expect(resolvePositiveLimit('nope', LIST_REPORT_LIMIT)).toBe(2000);
+  });
+
   it('builds the expected list reports', () => {
     expect(LIST_REPORTS.map((report) => report.id)).toEqual([
       'lists/most-books',
@@ -338,6 +494,999 @@ describe('static publish', () => {
       'lists/latest-created',
     ]);
     expect(LIST_CREATOR_REPORT.id).toBe('lists/creators-most-lists');
+    expect(LIST_UPDATED_REPORT).toMatchObject({
+      id: 'lists/most-recently-updated',
+      title: 'Lists — Most Recently Updated',
+      navLabel: 'Most Recently Updated',
+    });
+    expect(LIST_UPDATED_REPORT_LIMIT).toBe(2000);
+
+    const nav = renderNav(buildNav(), LIST_UPDATED_REPORT.id, '../');
+    const latest = nav.indexOf('href="../lists/latest-created.html"');
+    const updated = nav.indexOf(`href="../${LIST_UPDATED_REPORT.id}.html"`);
+    const staticLists = nav.indexOf('href="../lists/static-lists.html"');
+    expect(latest).toBeGreaterThanOrEqual(0);
+    expect(updated).toBeGreaterThan(latest);
+    expect(staticLists).toBeGreaterThan(updated);
+  });
+
+  it('builds fixed list-book reports with their own nav section', () => {
+    expect(LIST_BOOK_REPORT_LIMIT).toBe(1000);
+    expect(LIST_BOOK_RATING_SPLIT).toBe(1000);
+    expect(LIST_BOOK_MIN_VOTERS).toBe(50);
+    expect(LIST_BOOK_MIN_VOTES).toBe(1);
+    expect(LIST_BOOK_POPULAR_MIN_BOOKS).toBe(1000);
+    expect(LIST_BOOK_POPULAR_MIN_VOTERS).toBe(1000);
+    expect(LIST_BOOK_TOP_RANK_PCT).toBe(0.01);
+    expect(LIST_BOOK_POPULAR_MIN_LISTS).toBe(2);
+    expect(BOOK_LIST_REPORTS.map((report) => report.id)).toEqual([
+      'books/most-lists-under-1000-ratings',
+      'books/most-lists-1000-plus-ratings',
+      'books/most-list-votes-under-1000-ratings',
+      'books/most-list-votes-1000-plus-ratings',
+      'books/highest-list-score',
+      'books/highest-vote-share',
+      'books/votes-vs-ratings',
+      'books/high-rank-on-popular-lists',
+    ]);
+    expect(BOOK_LIST_REPORTS.map((report) => report.kind)).toEqual([
+      'most-lists-under-1000-ratings',
+      'most-lists-1000-plus-ratings',
+      'most-list-votes-under-1000-ratings',
+      'most-list-votes-1000-plus-ratings',
+      'highest-list-score',
+      'highest-vote-share',
+      'votes-vs-ratings',
+      'high-rank-on-popular-lists',
+    ]);
+    expect(LEGACY_BOOK_LIST_REPORTS.map((report) => report.id)).toEqual([
+      'books/most-lists',
+      'books/most-list-votes',
+    ]);
+    expect(ALL_BOOK_LIST_REPORTS.map((report) => report.id)).toEqual([
+      ...BOOK_LIST_REPORTS.map((report) => report.id),
+      ...LEGACY_BOOK_LIST_REPORTS.map((report) => report.id),
+    ]);
+    const nav = renderNav(buildNav(), 'books/highest-vote-share', '../');
+    const positions = BOOK_LIST_REPORTS.map((report) => nav.indexOf(`href="../${report.id}.html"`));
+    expect(positions.every((position) => position >= 0)).toBe(true);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    for (const report of BOOK_LIST_REPORTS) expect(nav).toContain(`>${report.navLabel}</a>`);
+    expect(nav).toContain('<details class="nav-section" open>\n<summary class="nav-heading">Books — by List</summary>');
+    expect(nav).toContain('class="active"');
+  });
+
+  it('puts the list histograms report in the Lists nav before the special reports', () => {
+    expect(LIST_HISTOGRAMS_REPORT).toMatchObject({
+      id: 'lists/histograms',
+      title: 'Lists — Histograms',
+      navLabel: 'Histograms',
+    });
+    const nav = renderNav(buildNav(), LIST_HISTOGRAMS_REPORT.id, '../');
+    const latest = nav.indexOf('href="../lists/latest-created.html"');
+    const histograms = nav.indexOf(`href="../${LIST_HISTOGRAMS_REPORT.id}.html"`);
+    const updated = nav.indexOf(`href="../${LIST_UPDATED_REPORT.id}.html"`);
+    expect(histograms).toBeGreaterThan(latest);
+    expect(updated).toBeGreaterThan(histograms);
+    expect(nav).toContain(`>${LIST_HISTOGRAMS_REPORT.navLabel}</a>`);
+  });
+
+  it('loads list-book reports with active-row, freshness, and tie guards', () => {
+    const db = getDb();
+    const stamp = '2026-11-11T00:00:00.000Z';
+    const stale = '2026-11-01T00:00:00.000Z';
+    const bookIds = ['9001', '9002', '9010', '9011', '9012', '9013', '9020'];
+    const listIds = ['8001', '8002', '8003', '8004', '8005'];
+    const insertBook = db.prepare('INSERT INTO books (id, title, author, author_id, ratings, last_updated) VALUES (?, ?, ?, ?, ?, ?)');
+    const insertMeta = db.prepare('INSERT INTO list_meta (list_id, num_books, num_voters, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)');
+    const insertScrape = db.prepare('INSERT INTO list_scrapes (list_id, list_name, first_scraped, last_scraped, num_scraped, num_books_scraped, reachable_capped) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insertMembership = db.prepare('INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const add = (
+      listId: string,
+      bookId: string,
+      votes: number | null,
+      score: number | null,
+      position: number,
+      reportedRank: number,
+      goneAt: string | null = null,
+      seenAt = stamp,
+    ) => insertMembership.run(listId, bookId, stamp, seenAt, goneAt, votes, score, position, reportedRank);
+
+    try {
+      for (const [id, title, ratings] of [
+        ['9001', 'List Book One', 100],
+        ['9002', 'List Book Two', 10],
+        ['9010', 'List Book Ten', 50],
+        ['9011', 'List Book Gone', 10],
+        ['9012', 'List Book Null', 5],
+        ['9013', 'List Book Zero', 5],
+        ['9020', 'Score Tie Book', 100],
+      ]) insertBook.run(id, title, 'Fixture Author', '77', ratings, stamp);
+      insertMeta.run('8001', 500, 100, stamp, stamp);
+      insertMeta.run('8002', 500, 100, stamp, stamp);
+      insertMeta.run('8003', 50, 10, stamp, stamp);
+      insertMeta.run('8004', 500, 100, stamp, stale);
+      insertMeta.run('8005', 500, 100, stamp, stamp);
+      insertScrape.run('8001', 'Alpha List', stamp, stamp, 1, 500, 0);
+      insertScrape.run('8002', 'Beta List', stamp, stamp, 1, 500, 0);
+      insertScrape.run('8005', 'Capped List', stamp, stamp, 1, 500, 1);
+
+      add('8001', '9001', 32, 3070, 1, 1);
+      add('8002', '9001', 8, 100, 4, 4);
+      add('8001', '9002', 32, 3070, 2, 2);
+      add('8002', '9002', 28, 100, 5, 5);
+      add('8005', '9010', 10, 200, 1, 3);
+      add('8003', '9010', 5, 50, 2, 4); // num_voters < 50: share excluded
+      add('8004', '9001', 20, 500, 6, 6); // stale denominator: share excluded
+      add('8001', '9010', 101, 10, 7, 7); // votes > num_voters: share excluded
+      add('8005', '9011', 50, 9999, 1, 1, stale); // gone: excluded everywhere
+      add('8005', '9012', null, null, 8, 8); // null metrics
+      add('8002', '9012', 1, 100, 9, 9);
+      add('8001', '9013', 0, 300, 10, 10); // votes < 1: share excluded
+      add('8002', '9020', 40, 3070, 3, 3);
+
+      const ids = (kind: Parameters<typeof loadBookListReportRows>[0]) =>
+        loadBookListReportRows(kind).map((row) => row.bookId);
+      expect(ids('most-lists')).toEqual(['9001', '9010', '9002', '9012', '9013', '9020']);
+      expect(ids('most-list-votes')).toEqual(['9010', '9001', '9002', '9020', '9012', '9013']);
+      expect(ids('highest-list-score')).toEqual(['9020', '9001', '9002', '9013', '9010', '9012']);
+
+      const mostListsRows = loadBookListReportRows('most-lists');
+      const mostVotesRows = loadBookListReportRows('most-list-votes');
+      expect(mostListsRows[0]).toMatchObject({ bookId: '9001', listCount: 3, ratings: 100 });
+      expect(mostVotesRows[0]).toMatchObject({ bookId: '9010', totalVotes: 116, ratings: 50 });
+
+      const scoreRows = loadBookListReportRows('highest-list-score');
+      expect(scoreRows[0]).toMatchObject({
+        bookId: '9020', score: 3070, votes: 40, voteShare: 0.4,
+        listId: '8002', listName: 'Beta List', reportedRank: 3, position: 3,
+      });
+      expect(scoreRows.find((row) => row.bookId === '9013')).toMatchObject({ votes: 0, voteShare: null, score: 300 });
+      expect(scoreRows.every((row) => row.score !== null)).toBe(true);
+
+      const shareRows = loadBookListReportRows('highest-vote-share');
+      expect(shareRows.map((row) => `${row.bookId}/${row.listId}`)).toEqual([
+        '9020/8002', '9001/8001', '9002/8001', '9002/8002', '9010/8005', '9001/8002', '9012/8002',
+      ]);
+      expect(shareRows[0]).toMatchObject({ votes: 40, numVoters: 100, voteShare: 0.4 });
+      expect(shareRows.every((row) => row.votes !== null && row.votes >= 1
+        && row.numVoters !== null && row.numVoters >= 50 && row.votes <= row.numVoters)).toBe(true);
+      expect(shareRows.some((row) => row.bookId === '9010' && row.listId === '8003')).toBe(false);
+      expect(shareRows.some((row) => row.bookId === '9010' && row.listId === '8001')).toBe(false);
+      expect(shareRows.some((row) => row.bookId === '9001' && row.listId === '8004')).toBe(false);
+      expect(shareRows.some((row) => row.bookId === '9013')).toBe(false);
+
+      const ratioRows = loadBookListReportRows('votes-vs-ratings');
+      expect(ratioRows.map((row) => row.bookId)).toEqual(['9002', '9010']);
+      expect(ratioRows[0]).toMatchObject({ listCount: 2, totalVotes: 60, ratings: 10 });
+      expect(ratioRows[1]).toMatchObject({ listCount: 1, totalVotes: 101, ratings: 50 });
+      expect(ratioRows.every((row) => row.ratings !== null && row.ratings > 0)).toBe(true);
+      expect(ratioRows.every((row) => row.listId === null && row.reportedRank === null && row.position === null)).toBe(true);
+      expect(ratioRows.some((row) => row.bookId === '9011')).toBe(false); // gone
+      expect(ratioRows.some((row) => row.bookId === '9013')).toBe(false); // zero votes
+      expect(ratioRows.some((row) => row.bookId === '9001')).toBe(false); // votes <= ratings
+
+      const summary = loadListBookReportSummary();
+      expect(summary).toMatchObject({ activeMemberships: 12, cappedLists: 1 });
+      const intro = renderBookListReportIntro('highest-vote-share', summary);
+      expect(intro).toContain('12 active list-book memberships');
+      expect(intro).toContain("Goodreads' reachable 100-page cap");
+      expect(intro).toContain('shares do not sum to 100%');
+      expect(renderBookListReportIntro('most-lists', summary)).toContain('Click a column heading to sort.');
+      expect(renderBookListReportIntro('most-list-votes', summary)).toContain('Click a column heading to sort.');
+      expect(renderBookListReportIntro('votes-vs-ratings', summary)).toContain('Click a column heading to sort.');
+      const table = renderBookListReportTable(shareRows, 'highest-vote-share');
+      expect(table).toContain('<table id="book-list-highest-vote-share-table">');
+      expect(table).toContain('<th class="num">Vote share</th>');
+      expect(table).toContain('40.0%');
+      expect(table).toContain('Capped List');
+
+      const mostListsTable = renderBookListReportTable(mostListsRows, 'most-lists');
+      expect(mostListsTable).toContain('<table id="book-list-most-lists-table" data-default-sort="lists">');
+      expect(mostListsTable).toContain('data-sort="lists"');
+      expect(mostListsTable).toContain('data-sort="ratings"');
+      expect(mostListsTable).toContain('data-ratings="100"');
+      expect(mostListsTable).toContain('<th class="num"><button type="button" class="sort-btn" data-sort="ratings">Ratings');
+      const mostVotesTable = renderBookListReportTable(mostVotesRows, 'most-list-votes');
+      expect(mostVotesTable).toContain('<table id="book-list-most-list-votes-table" data-default-sort="votes">');
+      expect(mostVotesTable).toContain('data-votes="116"');
+      expect(mostVotesTable).toContain('data-ratings="50"');
+
+      const ratioIntro = renderBookListReportIntro('votes-vs-ratings', summary);
+      expect(ratioIntro).toContain('One row per book');
+      expect(ratioIntro).toContain('Votes are summed across those lists');
+      expect(ratioIntro).toContain('candidate flag');
+      const ratioTable = renderBookListReportTable(ratioRows, 'votes-vs-ratings');
+      expect(ratioTable).toContain('<table id="book-list-votes-vs-ratings-table" data-default-sort="lists">');
+      expect(ratioTable).toContain('data-sort="ratings"');
+      expect(ratioTable).toContain('data-sort="lists"');
+      expect(ratioTable).toContain('data-sort="votes"');
+      expect(ratioTable).toContain('data-lists="2"');
+      expect(ratioTable).toContain('data-votes="101"');
+      expect(ratioTable).not.toContain('data-list-id=');
+      expect(ratioTable).not.toContain('Reported rank');
+    } finally {
+      db.prepare(`DELETE FROM list_books WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM list_scrapes WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM list_meta WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM books WHERE id IN (${bookIds.map(() => '?').join(', ')})`).run(...bookIds);
+    }
+  });
+
+  it('splits only most-lists and most-list-votes at 1000 ratings', () => {
+    const db = getDb();
+    const stamp = '2026-11-11T00:00:00.000Z';
+    const bookIds = ['9301', '9302', '9303', '9304'];
+    const listIds = ['8301'];
+    const insertBook = db.prepare('INSERT INTO books (id, title, author, author_id, ratings, last_updated) VALUES (?, ?, ?, ?, ?, ?)');
+    const insertMembership = db.prepare('INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+
+    try {
+      insertBook.run('9301', 'Low Ratings', 'Author', '1', 500, stamp);
+      insertBook.run('9302', 'High Ratings', 'Author', '1', 1000, stamp);
+      insertBook.run('9303', 'Unknown Ratings', 'Author', '1', null, stamp);
+      insertBook.run('9304', 'Zero Ratings', 'Author', '1', 0, stamp);
+      insertMembership.run('8301', '9301', stamp, stamp, null, 5, 50, 1, 1);
+      insertMembership.run('8301', '9302', stamp, stamp, null, 10, 90, 2, 2);
+      insertMembership.run('8301', '9303', stamp, stamp, null, 3, 30, 3, 3);
+      insertMembership.run('8301', '9304', stamp, stamp, null, 1, 10, 4, 4);
+
+      const ids = (kind: Parameters<typeof loadBookListReportRows>[0]) =>
+        loadBookListReportRows(kind).map((row) => row.bookId);
+
+      expect(ids('most-lists-under-1000-ratings')).toEqual(['9301', '9303', '9304']);
+      expect(ids('most-lists-1000-plus-ratings')).toEqual(['9302']);
+      expect(ids('most-list-votes-under-1000-ratings')).toEqual(['9301', '9303', '9304']);
+      expect(ids('most-list-votes-1000-plus-ratings')).toEqual(['9302']);
+
+      // The original combined reports still cover every bucket.
+      expect(ids('most-lists')).toEqual(['9301', '9302', '9303', '9304']);
+      expect(ids('most-list-votes')).toEqual(['9302', '9301', '9303', '9304']);
+      // highest-list-score is deliberately unchanged by the split.
+      expect(ids('highest-list-score')).toEqual(['9302', '9301', '9303', '9304']);
+
+      const summary = loadListBookReportSummary();
+      const underIntro = renderBookListReportIntro('most-lists-under-1000-ratings', summary);
+      expect(underIntro).toContain('fewer than 1,000 cached Goodreads ratings');
+      expect(underIntro).toContain('treated as 0');
+      const plusIntro = renderBookListReportIntro('most-list-votes-1000-plus-ratings', summary);
+      expect(plusIntro).toContain('1,000 or more cached Goodreads ratings');
+      expect(renderBookListReportIntro('highest-list-score', summary)).not.toContain('cached Goodreads ratings are included');
+
+      const underTable = renderBookListReportTable(
+        loadBookListReportRows('most-lists-under-1000-ratings'),
+        'most-lists-under-1000-ratings',
+      );
+      expect(underTable).toContain('<table id="book-list-most-lists-under-1000-ratings-table" data-default-sort="lists">');
+      expect(underTable).toContain('data-ratings="500"');
+      const plusTable = renderBookListReportTable(
+        loadBookListReportRows('most-list-votes-1000-plus-ratings'),
+        'most-list-votes-1000-plus-ratings',
+      );
+      expect(plusTable).toContain('<table id="book-list-most-list-votes-1000-plus-ratings-table" data-default-sort="votes">');
+      expect(plusTable).toContain('data-votes="10"');
+    } finally {
+      db.prepare(`DELETE FROM list_books WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM books WHERE id IN (${bookIds.map(() => '?').join(', ')})`).run(...bookIds);
+    }
+  });
+
+  it('loads high-rank-on-popular-lists with list-size, voter, and list-count guards', () => {
+    const db = getDb();
+    const stamp = '2026-11-11T00:00:00.000Z';
+    const stale = '2026-11-01T00:00:00.000Z';
+    const bookIds = ['9101', '9102', '9103', '9104'];
+    const listIds = ['8101', '8102', '8103', '8104', '8105', '8106'];
+    const insertBook = db.prepare('INSERT INTO books (id, title, author, author_id, ratings, last_updated) VALUES (?, ?, ?, ?, ?, ?)');
+    const insertMeta = db.prepare('INSERT INTO list_meta (list_id, num_books, num_voters, first_seen, last_seen) VALUES (?, ?, ?, ?, ?)');
+    const insertScrape = db.prepare('INSERT INTO list_scrapes (list_id, list_name, first_scraped, last_scraped, num_scraped, num_books_scraped, reachable_capped) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insertMembership = db.prepare('INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    const add = (
+      listId: string,
+      bookId: string,
+      votes: number,
+      score: number,
+      position: number,
+      reportedRank: number,
+      goneAt: string | null = null,
+    ) => insertMembership.run(listId, bookId, stamp, stamp, goneAt, votes, score, position, reportedRank);
+
+    try {
+      insertBook.run('9101', 'Popular Top', 'Fixture Author', '77', 5000, stamp);
+      insertBook.run('9102', 'One List Top', 'Fixture Author', '77', 100, stamp);
+      insertBook.run('9103', 'Gone Top', 'Fixture Author', '77', 100, stamp);
+      insertBook.run('9104', 'Two List Top', 'Fixture Author', '77', 200, stamp);
+      insertMeta.run('8101', 10000, 20000, stamp, stamp);
+      insertMeta.run('8102', 5000, 8000, stamp, stamp);
+      insertMeta.run('8103', 200, 5000, stamp, stamp); // too few books
+      insertMeta.run('8104', 10000, 100, stamp, stamp); // too few voters
+      insertMeta.run('8105', 10000, 15000, stamp, stamp);
+      insertMeta.run('8106', 10000, 15000, stamp, stale); // stale denominator: excluded
+      insertScrape.run('8101', 'Huge List One', stamp, stamp, 1, 10000, 0);
+      insertScrape.run('8102', 'Huge List Two', stamp, stamp, 1, 5000, 0);
+      insertScrape.run('8105', 'Capped Huge List', stamp, stamp, 1, 10000, 1);
+
+      add('8101', '9101', 100, 10000, 1, 5);
+      add('8102', '9101', 60, 6000, 1, 2);
+      add('8105', '9101', 40, 4000, 1, 3);
+      add('8103', '9101', 10, 1000, 1, 1); // too few books on the list
+      add('8104', '9101', 10, 1000, 1, 1); // too few voters on the list
+      add('8106', '9101', 10, 1000, 1, 1); // stale list metadata: excluded
+      add('8101', '9102', 5, 500, 1, 1); // only one qualifying list
+      add('8102', '9102', 1, 100, 400, 400); // rank not in top 1%
+      add('8101', '9103', 10, 1000, 1, 1, stale); // gone
+      add('8102', '9103', 10, 1000, 1, 1, stale); // gone
+      add('8101', '9104', 20, 2000, 1, 50); // 0.5% of 10,000 books
+      add('8102', '9104', 10, 1000, 1, 10); // 0.2% of 5,000 books
+
+      const rows = loadBookListReportRows('high-rank-on-popular-lists');
+      expect(rows.map((row) => row.bookId)).toEqual(['9101', '9104']);
+      expect(rows[0]).toMatchObject({
+        listCount: 3, totalVotes: 200, bestRankPct: 0.0003, reportedRank: 3,
+        ratings: 5000, listId: '8105', listName: 'Capped Huge List', numVoters: 15000,
+      });
+      expect(rows[1]).toMatchObject({
+        listCount: 2, totalVotes: 30, bestRankPct: 0.002, reportedRank: 10, listId: '8102',
+      });
+      expect(rows.every((row) => row.listCount !== null && row.listCount >= LIST_BOOK_POPULAR_MIN_LISTS)).toBe(true);
+
+      const summary = loadListBookReportSummary();
+      expect(summary).toMatchObject({ popularLists: 4, trackedPopularLists: 3 });
+      const intro = renderBookListReportIntro('high-rank-on-popular-lists', summary);
+      expect(intro).toContain('4 list(s) have metadata loaded with at least 1,000 books and 1,000 voters');
+      expect(intro).toContain('3 of those have fresh metadata and a tracked membership in the top 1%');
+      expect(intro).toContain('older scrapes cannot be reconstructed');
+      expect(intro).toContain('Click a column heading to sort.');
+      const table = renderBookListReportTable(rows, 'high-rank-on-popular-lists');
+      expect(table).toContain('<table id="book-list-high-rank-on-popular-lists-table" data-default-sort="ratio">');
+      expect(table).toContain('<th class="num"><button type="button" class="sort-btn" data-sort="ratio">Votes / ratings');
+      for (const field of Object.keys(BOOK_LIST_SORT_ATTRIBUTES)) {
+        expect(table).toContain(`data-sort="${field}"`);
+      }
+      expect(table).toContain('data-lists="3"');
+      expect(table).toContain('data-rank="3"');
+      expect(table).toContain('data-rank-pct="0.0003"');
+      expect(table).toContain('data-votes="200"');
+      expect(table).toContain('data-ratings="5000"');
+      expect(table).toContain('data-ratio="0.04"');
+      expect(table).toContain('data-voters="15000"');
+      expect(table).toContain('data-last-seen="2026-11-11T00:00:00.000Z"');
+      expect(table).toContain('0.03%');
+      expect(table).toContain('0.04×');
+      expect(table).toContain('Capped Huge List');
+    } finally {
+      db.prepare(`DELETE FROM list_books WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM list_scrapes WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM list_meta WHERE list_id IN (${listIds.map(() => '?').join(', ')})`).run(...listIds);
+      db.prepare(`DELETE FROM books WHERE id IN (${bookIds.map(() => '?').join(', ')})`).run(...bookIds);
+    }
+  });
+
+  it('sorts the per-book rollup tables by ratings with the client script', () => {
+    type FakeEl = {
+      attrs: Record<string, string>;
+      rows: FakeEl[];
+      textContent: string;
+      getAttribute: (name: string) => string | null;
+      addEventListener: (type: string, fn: () => void) => void;
+      click: () => void;
+      querySelector: (selector: string) => FakeEl | null;
+      querySelectorAll: (selector: string) => FakeEl[];
+      appendChild: (child: FakeEl) => void;
+    };
+    const leaf = (): FakeEl => ({
+      attrs: {}, rows: [], textContent: '', getAttribute: () => null,
+      addEventListener: () => {}, click: () => {}, querySelector: () => null,
+      querySelectorAll: () => [], appendChild: () => {},
+    });
+    const el = (attrs: Record<string, string> = {}, options: { buttons?: FakeEl[]; tbody?: FakeEl } = {}): FakeEl => {
+      const handlers: Array<() => void> = [];
+      const arrow = leaf();
+      const node: FakeEl = {
+        attrs,
+        rows: [],
+        textContent: '',
+        getAttribute: (name) => (name in attrs ? attrs[name] : null),
+        addEventListener: (_type, fn) => handlers.push(fn),
+        click: () => handlers.forEach((fn) => fn()),
+        querySelector: (selector) => (selector === 'tbody' ? (options.tbody ?? null) : selector === '.sort-arrow' ? arrow : null),
+        querySelectorAll: (selector) => (selector === '[data-sort]' ? (options.buttons ?? []) : []),
+        appendChild: (child) => {
+          const index = node.rows.indexOf(child);
+          if (index !== -1) node.rows.splice(index, 1);
+          node.rows.push(child);
+        },
+      };
+      return node;
+    };
+    expect(BOOK_LIST_SORT_SCRIPT).toContain(JSON.stringify(BOOK_LIST_SORT_ATTRIBUTES));
+
+    const rows = [
+      { bookId: 'b', listCount: 5, totalVotes: 25, ratings: 50 },
+      { bookId: 'c', listCount: 3, totalVotes: 40, ratings: 500 },
+      { bookId: 'a', listCount: 2, totalVotes: 10, ratings: 100 },
+    ] as Parameters<typeof renderBookListReportTable>[0];
+    const html = renderBookListReportTable(rows, 'most-lists');
+    const buttons = [...html.matchAll(/data-sort="([^"]+)"/g)].map((match) => el({ 'data-sort': match[1] }));
+    const bodyRows = [...html.matchAll(/<tr data-book-id="([^"]+)"([^>]*)>/g)].map((match) => {
+      const attrs: Record<string, string> = { 'data-book-id': match[1] };
+      for (const attr of match[2].matchAll(/data-([a-z-]+)="([^"]*)"/g)) attrs[`data-${attr[1]}`] = attr[2];
+      return el(attrs);
+    });
+    expect(bodyRows).toHaveLength(3);
+    expect(buttons.map((button) => button.attrs['data-sort'])).toEqual(['lists', 'ratings']);
+
+    const tbody = el();
+    tbody.rows = bodyRows;
+    const table = el({ 'data-default-sort': 'lists' }, { buttons, tbody });
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => (selector.includes('book-list-') ? table : null),
+    };
+    try {
+      new Function(BOOK_LIST_SORT_SCRIPT)();
+      const order = () => tbody.rows.map((row) => row.attrs['data-book-id']);
+      const click = (field: string) => buttons.find((button) => button.attrs['data-sort'] === field)!.click();
+      expect(order()).toEqual(['b', 'c', 'a']);
+      click('ratings');
+      expect(order()).toEqual(['c', 'a', 'b']);
+      click('ratings');
+      expect(order()).toEqual(['b', 'a', 'c']);
+      click('lists');
+      expect(order()).toEqual(['b', 'c', 'a']);
+
+      const rankRows = [
+        { bookId: '2', listCount: 3, totalVotes: 20, ratings: 1000, reportedRank: 1, bestRankPct: 0.0001, numVoters: 5000, lastSeen: '2026-11-03T00:00:00.000Z' },
+        { bookId: '10', listCount: 2, totalVotes: 60, ratings: 100, reportedRank: 2, bestRankPct: 0.0002, numVoters: 2000, lastSeen: '2026-11-02T00:00:00.000Z' },
+        { bookId: '1', listCount: 4, totalVotes: 10, ratings: 500, reportedRank: 3, bestRankPct: 0.0003, numVoters: 1000, lastSeen: '2026-11-01T00:00:00.000Z' },
+      ] as Parameters<typeof renderBookListReportTable>[0];
+      const rankHtml = renderBookListReportTable(rankRows, 'high-rank-on-popular-lists');
+      expect(rankHtml).toContain('data-default-sort="ratio"');
+      const rankButtons = [...rankHtml.matchAll(/data-sort="([^"]+)"/g)].map((match) => el({ 'data-sort': match[1] }));
+      expect([...rankButtons.map((button) => button.attrs['data-sort'])].sort())
+        .toEqual([...Object.keys(BOOK_LIST_SORT_ATTRIBUTES)].sort());
+      const rankBodyRows = [...rankHtml.matchAll(/<tr data-book-id="([^"]+)"([^>]*)>/g)].map((match) => {
+        const attrs: Record<string, string> = { 'data-book-id': match[1] };
+        for (const attr of match[2].matchAll(/data-([a-z-]+)="([^"]*)"/g)) attrs[`data-${attr[1]}`] = attr[2];
+        return el(attrs);
+      });
+      const rankTbody = el();
+      rankTbody.rows = rankBodyRows;
+      const rankTable = el({ 'data-default-sort': 'ratio' }, { buttons: rankButtons, tbody: rankTbody });
+      (globalThis as { document?: unknown }).document = {
+        querySelector: (selector: string) => (selector.includes('book-list-') ? rankTable : null),
+      };
+      new Function(BOOK_LIST_SORT_SCRIPT)();
+      const rankOrder = () => rankTbody.rows.map((row) => row.attrs['data-book-id']);
+      const clickRank = (field: string) => rankButtons.find((button) => button.attrs['data-sort'] === field)!.click();
+      expect(rankOrder()).toEqual(['10', '1', '2']);
+      clickRank('lists');
+      expect(rankOrder()).toEqual(['1', '2', '10']);
+      clickRank('rank');
+      expect(rankOrder()).toEqual(['1', '10', '2']);
+      clickRank('ratio');
+      expect(rankOrder()).toEqual(['10', '1', '2']);
+      clickRank('ratio');
+      expect(rankOrder()).toEqual(['1', '2', '10']);
+      clickRank('lastSeen');
+      expect(rankOrder()).toEqual(['2', '10', '1']);
+    } finally {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it('loads only changed lists, newest first', () => {
+    const db = getDb();
+    const ids = ['upd-new', 'upd-no-count', 'upd-old', 'upd-tie-a', 'upd-tie-b'];
+    const holes = ids.map(() => '?').join(', ');
+    const insertMeta = db.prepare(`
+      INSERT INTO list_meta (
+        list_id, num_books, num_voters, num_likes, created_at, created_at_raw,
+        creator_id, creator_name, meta_missing, is_static, num_changed,
+        last_changed, first_seen, last_seen
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertScrape = db.prepare(`
+      INSERT INTO list_scrapes (list_id, list_name, first_scraped, last_scraped, num_scraped, num_books_scraped)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const stamp = '2026-11-01T00:00:00Z';
+
+    try {
+      db.prepare(`DELETE FROM list_meta WHERE list_id IN (${holes})`).run(...ids);
+      db.prepare(`DELETE FROM list_scrapes WHERE list_id IN (${holes})`).run(...ids);
+
+      insertMeta.run('upd-new', 10, 1, 0, '2020-01-01', 'January 1st, 2020', '1', 'Alice', 0, 0, 0, null, stamp, stamp);
+      insertMeta.run('upd-no-count', 10, 1, 0, '2020-01-01', 'January 1st, 2020', '1', 'Alice', 0, 0, 0, '2026-11-22T00:00:00Z', stamp, stamp);
+      insertMeta.run('upd-old', 20, 2, 1, '2019-01-01', 'January 1st, 2019', '2', 'Bob', 0, 0, 2, '2026-11-20T00:00:00Z', stamp, stamp);
+      insertMeta.run('upd-tie-a', 30, 3, 2, '2018-01-01', 'January 1st, 2018', '3', 'Carol', 1, 1, 3, '2026-11-21T00:00:00Z', stamp, stamp);
+      insertMeta.run('upd-tie-b', 40, 4, null, null, null, null, 'deleted user', 0, 0, 1, '2026-11-21T00:00:00Z', stamp, stamp);
+
+      insertScrape.run('upd-new', 'New List', stamp, stamp, 1, 10);
+      insertScrape.run('upd-old', 'Old List', stamp, stamp, 1, 20);
+      insertScrape.run('upd-tie-a', 'Tie A', stamp, stamp, 1, 30);
+
+      const rows = loadListUpdatedRows();
+      expect(rows.map((row) => row.listId)).toEqual(['upd-tie-a', 'upd-tie-b', 'upd-old']);
+      expect(rows[0]).toMatchObject({
+        title: 'Tie A',
+        numBooks: 30,
+        numVoters: 3,
+        numLikes: 2,
+        createdAt: '2018-01-01',
+        creatorId: '3',
+        creatorName: 'Carol',
+        numChanged: 3,
+        lastChanged: '2026-11-21T00:00:00Z',
+      });
+      expect(rows[1].title).toBe('upd-tie-b');
+      expect(rows[1].numLikes).toBeNull();
+      expect(rows[1].createdAt).toBeNull();
+      expect(rows[1].creatorId).toBeNull();
+      expect(loadListUpdatedRows(2).map((row) => row.listId)).toEqual(['upd-tie-a', 'upd-tie-b']);
+    } finally {
+      db.prepare(`DELETE FROM list_meta WHERE list_id IN (${holes})`).run(...ids);
+      db.prepare(`DELETE FROM list_scrapes WHERE list_id IN (${holes})`).run(...ids);
+    }
+  });
+
+  it('renders only the requested columns in the recently-updated table', () => {
+    const rows = [
+      listUpdatedRow({ listId: '100', title: 'Big & bold' }),
+      listUpdatedRow({
+        listId: '200',
+        title: 'No Creator',
+        numLikes: null,
+        createdAt: null,
+        creatorId: null,
+        creatorName: 'deleted user',
+        lastChanged: '2026-11-20T00:00:00Z',
+      }),
+    ];
+    const html = renderListUpdatedTable(rows);
+
+    for (const label of ['#', 'List', 'Created', 'Creator']) {
+      expect(html).toContain(`>${label}</th>`);
+    }
+    for (const [field, label] of [
+      ['lastChanged', 'Last changed'],
+      ['numChanged', 'Changes'],
+      ['numBooks', 'Books'],
+      ['numVoters', 'Voters'],
+      ['numLikes', 'Likes'],
+    ]) {
+      expect(html).toContain(`data-sort="${field}">${label} <span`);
+    }
+    for (const label of [
+      'List ID', 'Created (raw)', 'Creator ID', 'Meta missing', 'Static', 'First seen', 'Last seen',
+    ]) {
+      expect(html).not.toContain(`>${label}</th>`);
+    }
+    for (const field of Object.keys(LIST_UPDATED_SORT_ATTRIBUTES)) {
+      expect(html).toContain(`data-sort="${field}"`);
+    }
+    expect(html).toContain('<table id="list-updated-table" data-default-sort="lastChanged">');
+    expect(html).toContain('data-list-id="100" data-last-changed="2026-11-21T00:00:00Z" data-changes="2" data-books="100" data-voters="10" data-likes="5"');
+    expect(html).toContain('https://www.goodreads.com/list/show/100');
+    expect(html).toContain('https://www.goodreads.com/list/created/1');
+    expect(html).toContain('Big &amp; bold');
+    expect(html.indexOf('Big &amp; bold')).toBeLessThan(html.indexOf('No Creator'));
+    expect(html).toContain('deleted user');
+    expect(html).not.toContain('list/created/deleted');
+    expect(html).toContain('<td class="num">—</td>');
+  });
+
+  it('sorts the recently-updated table by change count, books, voters, and likes', () => {
+    const rows = [
+      listUpdatedRow({ listId: '1', title: 'A', numBooks: 10, numVoters: 300, numLikes: null, numChanged: 5, lastChanged: '2026-11-18T00:00:00Z' }),
+      listUpdatedRow({ listId: '2', title: 'B', numBooks: 30, numVoters: 100, numLikes: 2, numChanged: 1, lastChanged: '2026-11-21T00:00:00Z' }),
+      listUpdatedRow({ listId: '3', title: 'C', numBooks: 20, numVoters: 200, numLikes: 9, numChanged: 3, lastChanged: '2026-11-20T00:00:00Z' }),
+    ];
+    const html = renderListUpdatedTable(rows);
+
+    interface FakeEl {
+      attrs: Record<string, string>;
+      getAttribute: (name: string) => string | null;
+      addEventListener: (type: string, fn: () => void) => void;
+      click: () => void;
+      querySelector: (selector: string) => FakeEl | null;
+      querySelectorAll: (selector: string) => FakeEl[];
+      appendChild: (child: FakeEl) => void;
+      rows: FakeEl[];
+      textContent: string;
+    }
+    function elWithoutNesting(): FakeEl {
+      return {
+        attrs: {},
+        getAttribute: () => null,
+        addEventListener: () => {},
+        click: () => {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild: () => {},
+        rows: [],
+        textContent: '',
+      };
+    }
+    function el(attrs: Record<string, string> = {}, options: { buttons?: FakeEl[]; tbody?: FakeEl } = {}): FakeEl {
+      const handlers: Array<() => void> = [];
+      const arrow = elWithoutNesting();
+      const node: FakeEl = {
+        attrs,
+        getAttribute: (name) => (name in attrs ? attrs[name] : null),
+        addEventListener: (_type, fn) => handlers.push(fn),
+        click: () => handlers.forEach((fn) => fn()),
+        querySelector: (selector) => (selector === 'tbody' ? (options.tbody ?? null) : selector === '.sort-arrow' ? arrow : null),
+        querySelectorAll: (selector) => (selector === '[data-sort]' ? (options.buttons ?? []) : []),
+        appendChild: (child) => {
+          const index = node.rows.indexOf(child);
+          if (index !== -1) node.rows.splice(index, 1);
+          node.rows.push(child);
+        },
+        rows: [],
+        textContent: '',
+      };
+      return node;
+    }
+
+    const buttons = [...html.matchAll(/data-sort="([^"]+)"/g)].map((match) => el({ 'data-sort': match[1] }));
+    const bodyRows = [...html.matchAll(/<tr data-list-id="([^"]+)"([^>]*)>/g)].map((match) => {
+      const attrs: Record<string, string> = { 'data-list-id': match[1] };
+      for (const attr of match[2].matchAll(/data-([a-z-]+)="([^"]*)"/g)) {
+        attrs[`data-${attr[1]}`] = attr[2];
+      }
+      return el(attrs);
+    });
+    expect(bodyRows).toHaveLength(3);
+    for (const field of Object.keys(LIST_UPDATED_SORT_ATTRIBUTES)) {
+      expect(buttons.some((button) => button.attrs['data-sort'] === field)).toBe(true);
+      const attr = LIST_UPDATED_SORT_ATTRIBUTES[field as keyof typeof LIST_UPDATED_SORT_ATTRIBUTES];
+      expect(bodyRows[0].attrs[`data-${attr}`]).toBeDefined();
+    }
+
+    const tbody = el();
+    tbody.rows = bodyRows;
+    const table = el({ 'data-default-sort': 'lastChanged' }, { buttons, tbody });
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => (selector === '#list-updated-table' ? table : null),
+    };
+    try {
+      new Function(LIST_UPDATED_SORT_SCRIPT)();
+      const order = () => tbody.rows.map((row) => row.attrs['data-list-id']);
+      const click = (field: string) => buttons.find((button) => button.attrs['data-sort'] === field)!.click();
+
+      click('numBooks');
+      expect(order()).toEqual(['2', '3', '1']);
+      click('numBooks');
+      expect(order()).toEqual(['1', '3', '2']);
+      click('numVoters');
+      expect(order()).toEqual(['1', '3', '2']);
+      click('numLikes');
+      expect(order()).toEqual(['3', '2', '1']);
+      click('numChanged');
+      expect(order()).toEqual(['1', '3', '2']);
+      click('lastChanged');
+      expect(order()).toEqual(['2', '3', '1']);
+      click('lastChanged');
+      expect(order()).toEqual(['1', '3', '2']);
+    } finally {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
+  });
+
+  it('defines the sitemap-gap report directly after the updated report in the Lists nav', () => {
+    expect(LIST_SITEMAP_GAP_REPORT).toMatchObject({
+      id: 'lists/missing-from-sitemap',
+      title: 'Lists — Missing From Sitemap',
+      navLabel: 'Missing From Sitemap',
+    });
+    expect(LIST_SITEMAP_GAP_REPORT_LIMIT).toBe(2000);
+    expect(DEFAULT_RECENT_ERROR_WINDOW_DAYS).toBe(30);
+    expect(DEFAULT_MAX_RECENT_ERRORS).toBe(3);
+
+    const nav = renderNav(buildNav(), LIST_SITEMAP_GAP_REPORT.id, '../');
+    const updated = nav.indexOf(`href="../${LIST_UPDATED_REPORT.id}.html"`);
+    const gap = nav.indexOf(`href="../${LIST_SITEMAP_GAP_REPORT.id}.html"`);
+    const staticLists = nav.indexOf('href="../lists/static-lists.html"');
+    expect(updated).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeGreaterThan(updated);
+    expect(staticLists).toBeGreaterThan(gap);
+    expect(nav).toContain(`>${LIST_SITEMAP_GAP_REPORT.navLabel}</a>`);
+  });
+
+  it('loads only verified sitemap gaps, newest sitemap first', () => {
+    const db = getDb();
+    const prefix = 'sg-';
+    const cleanup = (): void => {
+      db.prepare('DELETE FROM list_check_events WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_checks WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_sitemap_lists WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_scrapes WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_meta WHERE list_id LIKE ?').run(`${prefix}%`);
+    };
+    cleanup();
+    db.prepare('DELETE FROM list_sitemap_snapshots').run();
+
+    const stamp = '2026-11-01T00:00:00Z';
+    const now = new Date('2026-11-30T00:00:00Z');
+    const insertMeta = db.prepare(`
+      INSERT INTO list_meta (
+        list_id, num_books, num_voters, num_likes, created_at, created_at_raw,
+        creator_id, creator_name, meta_missing, is_static, num_changed,
+        last_changed, first_seen, last_seen
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertScrape = db.prepare(`
+      INSERT INTO list_scrapes (list_id, list_name, first_scraped, last_scraped, num_scraped, num_books_scraped)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    const insertSitemap = db.prepare(`
+      INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+      VALUES (?, ?, ?, ?)
+    `);
+    const insertCheck = db.prepare(`
+      INSERT INTO list_checks (list_id, checked_at, source, outcome, http_status, error, last_verified_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertEvent = db.prepare(`
+      INSERT INTO list_check_events (list_id, checked_at, source, outcome, http_status, error)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+
+    try {
+      expect(loadListSitemapGapRows({ now })).toEqual([]);
+
+      const insertSnapshot = db.prepare(`
+        INSERT INTO list_sitemap_snapshots (snapshot_date, shard_count, entries, first_seen_at, completed_at, status)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `);
+      insertSnapshot.run('2026-11-01', 1, 10, stamp, stamp, 'done');
+      insertSnapshot.run('2026-11-14', 3, 100, stamp, stamp, 'done');
+      insertSnapshot.run('2026-11-21', 2, 50, stamp, stamp, 'in_progress');
+      insertSnapshot.run('2026-11-30', 1, 0, stamp, stamp, 'done');
+
+      for (const id of [
+        'sg-tie-a', 'sg-tie-b', 'sg-old', 'sg-never', 'sg-windowed', 'sg-latest-only',
+        'sg-exact', 'sg-unverified', 'sg-gone', 'sg-flaky', 'sg-future',
+      ]) {
+        insertMeta.run(id, 10, 1, 0, '2020-01-01', 'January 1st, 2020', '1', 'Alice', 0, 0, 0, null, stamp, stamp);
+      }
+      db.prepare('UPDATE list_meta SET num_books=30, num_voters=3, num_likes=2, created_at=?, creator_id=?, creator_name=? WHERE list_id=?')
+        .run('2018-01-01', '3', 'Carol', 'sg-tie-a');
+      db.prepare('UPDATE list_meta SET num_books=40, num_voters=4, num_likes=NULL, created_at=NULL, creator_id=NULL, creator_name=? WHERE list_id=?')
+        .run('deleted user', 'sg-tie-b');
+      db.prepare('UPDATE list_meta SET num_books=20, num_voters=2, num_likes=1, created_at=?, created_at_raw=?, creator_id=?, creator_name=? WHERE list_id=?')
+        .run('2019-01-01', 'January 1st, 2019', '2', 'Bob', 'sg-old');
+      db.prepare('UPDATE list_meta SET num_changed=1 WHERE list_id=?').run('sg-tie-b');
+      insertScrape.run('sg-tie-a', 'Tie A', stamp, stamp, 1, 30);
+      insertScrape.run('sg-old', 'Old List', stamp, stamp, 1, 20);
+
+      insertSitemap.run('sg-tie-a', '2026-11-12', '2026-11-12', '2026-11-12T00:00:00Z');
+      insertSitemap.run('sg-tie-b', '2026-11-12', '2026-11-12', '2026-11-12T00:00:00Z');
+      insertSitemap.run('sg-old', '2026-11-10', '2026-11-10', '2026-11-10T00:00:00Z');
+      insertSitemap.run('sg-latest-only', '2026-11-20', '2026-11-20', '2026-11-20T00:00:00Z');
+      insertSitemap.run('sg-exact', '2026-11-14', '2026-11-14', '2026-11-14T00:00:00Z');
+      insertSitemap.run('sg-flaky', '2026-11-01', '2026-11-01', '2026-11-01T00:00:00Z');
+      insertSitemap.run('sg-future', '2026-11-30', '2026-11-30', '2026-11-30T00:00:00Z');
+
+      for (const id of [
+        'sg-tie-a', 'sg-tie-b', 'sg-old', 'sg-never', 'sg-windowed', 'sg-latest-only',
+        'sg-exact', 'sg-gone', 'sg-flaky', 'sg-future',
+      ]) {
+        insertCheck.run(id, '2026-11-22T00:00:00Z', 'sitemap_gap_checker', 'ok', 200, null, '2026-11-29T00:00:00Z');
+      }
+      insertCheck.run('sg-unverified', '2026-11-22T00:00:00Z', 'sitemap_gap_checker', 'error', 500, 'boom', null);
+      db.prepare('UPDATE list_checks SET outcome = ? WHERE list_id = ?').run('gone', 'sg-gone');
+
+      ['error', 'error', 'throttled', 'gone'].forEach((outcome, i) => {
+        insertEvent.run('sg-flaky', `2026-11-15T00:00:0${i}Z`, 'sitemap_gap_checker', outcome, 500, 'boom');
+      });
+      for (let i = 0; i < 3; i++) {
+        insertEvent.run('sg-windowed', `2026-11-15T00:00:0${i}Z`, 'sitemap_gap_checker', 'error', 500, 'boom');
+      }
+      for (let i = 0; i < 2; i++) {
+        insertEvent.run('sg-windowed', `2026-10-01T00:00:0${i}Z`, 'sitemap_gap_checker', 'error', 500, 'stale');
+      }
+      insertEvent.run('sg-windowed', '2026-11-16T00:00:00Z', 'sitemap_gap_checker', 'ok', 200, null);
+
+      const rows = loadListSitemapGapRows({ now });
+      expect(rows.map((row) => row.listId)).toEqual([
+        'sg-tie-a', 'sg-tie-b', 'sg-old', 'sg-never', 'sg-windowed',
+      ]);
+      expect(rows[0]).toMatchObject({
+        title: 'Tie A',
+        numBooks: 30,
+        numVoters: 3,
+        numLikes: 2,
+        createdAt: '2018-01-01',
+        creatorId: '3',
+        creatorName: 'Carol',
+        numChanged: 0,
+        lastSitemapDate: '2026-11-12',
+        lastVerifiedAt: '2026-11-29T00:00:00Z',
+      });
+      expect(rows.find((row) => row.listId === 'sg-never')?.lastSitemapDate).toBeNull();
+      expect(rows.find((row) => row.listId === 'sg-tie-b')?.numLikes).toBeNull();
+
+      // An explicit snapshot override replaces the resolved 2026-11-14 one.
+      expect(loadListSitemapGapRows({ now, snapshotDate: '2026-11-21' }).map((row) => row.listId)).toEqual([
+        'sg-latest-only', 'sg-exact', 'sg-tie-a', 'sg-tie-b', 'sg-old', 'sg-never', 'sg-windowed',
+      ]);
+      // Tightening the threshold withholds the list that had exactly 3 errors.
+      expect(loadListSitemapGapRows({ now, maxRecentErrors: 2 }).map((row) => row.listId)).not.toContain('sg-windowed');
+    } finally {
+      cleanup();
+      db.prepare('DELETE FROM list_sitemap_snapshots').run();
+    }
+  });
+
+  it('caps the sitemap-gap report at 2000 rows regardless of --limit', () => {
+    const db = getDb();
+    const prefix = 'sgcap-';
+    const cleanup = (): void => {
+      db.prepare('DELETE FROM list_check_events WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_checks WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_sitemap_lists WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_scrapes WHERE list_id LIKE ?').run(`${prefix}%`);
+      db.prepare('DELETE FROM list_meta WHERE list_id LIKE ?').run(`${prefix}%`);
+    };
+    cleanup();
+    const now = new Date('2026-11-30T00:00:00Z');
+    const stamp = '2026-11-01T00:00:00Z';
+    const insertMeta = db.prepare(`
+      INSERT INTO list_meta (list_id, num_books, num_voters, num_likes, created_at, creator_id, creator_name, meta_missing, is_static, num_changed, last_changed, first_seen, last_seen)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const insertCheck = db.prepare(`
+      INSERT INTO list_checks (list_id, checked_at, source, outcome, http_status, error, last_verified_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    try {
+      for (let i = 0; i < 2001; i++) {
+        const id = `${prefix}${String(i).padStart(4, '0')}`;
+        insertMeta.run(id, 1, 1, 0, '2020-01-01', '1', 'Alice', 0, 0, 0, null, stamp, stamp);
+        insertCheck.run(id, '2026-11-22T00:00:00Z', 'sitemap_gap_checker', 'ok', 200, null, '2026-11-29T00:00:00Z');
+      }
+      const rows = loadListSitemapGapRows({ snapshotDate: '2026-11-21', now });
+      expect(rows).toHaveLength(LIST_SITEMAP_GAP_REPORT_LIMIT);
+      expect(rows[0].listId).toBe(`${prefix}0000`);
+      expect(rows[1999].listId).toBe(`${prefix}1999`);
+      expect(loadListSitemapGapRows({ snapshotDate: '2026-11-21', now, limit: 2 })).toHaveLength(2);
+      expect(loadListSitemapGapRows({ snapshotDate: '2026-11-21', now, limit: 3000 })).toHaveLength(2000);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('renders the exact sitemap-gap columns, links, and blank sitemap cells', () => {
+    const html = renderListSitemapGapTable([
+      listSitemapGapRow({
+        listId: '100',
+        lastSitemapDate: null,
+        numLikes: null,
+        createdAt: null,
+        creatorId: null,
+        creatorName: 'deleted user',
+      }),
+      listSitemapGapRow({ listId: '200', title: 'Big & bold', lastSitemapDate: '2026-11-01' }),
+    ]);
+
+    const head = html.match(/<thead><tr>(.*?)<\/tr><\/thead>/)![1];
+    const labels = [...head.matchAll(/<th[^>]*>(?:<button[^>]*>)?([^<]+)/g)].map((match) => match[1].trim());
+    expect(labels).toEqual([
+      '#', 'Last sitemap', 'Last verified', 'Changes', 'List', 'Books', 'Voters', 'Likes', 'Created', 'Creator',
+    ]);
+    expect(html).toContain('<table id="list-sitemap-gap-table" data-default-sort="lastSitemap">');
+    for (const field of ['lastSitemap', 'lastVerified', 'numChanged', 'numBooks', 'numVoters', 'numLikes']) {
+      expect(html).toContain(`data-sort="${field}"`);
+    }
+    expect(html).not.toContain('data-sort="createdAt"');
+    expect(html).toContain(
+      '<tr data-list-id="100" data-last-sitemap="" data-last-verified="2026-11-29T00:00:00Z" data-changes="2" data-books="100" data-voters="10" data-likes=""><td class="num">1</td><td class="date"></td><td class="date">2026-11-29T00:00:00Z</td><td class="num">2</td>',
+    );
+    expect(html).toContain('Big &amp; bold');
+    expect(html).toContain('https://www.goodreads.com/list/show/200');
+    expect(html).toContain('https://www.goodreads.com/list/created/1');
+    expect(html).toContain('deleted user');
+    expect(html).not.toContain('list/created/deleted');
+    expect(html).toContain('<td class="num">—</td>');
+    expect(renderListSitemapGapTable([])).toContain('No verified sitemap-gap lists');
+  });
+
+  it('sorts the sitemap-gap table by every sortable column using the client script', () => {
+    expect(LIST_SITEMAP_GAP_SORT_SCRIPT).toContain("querySelector('#list-sitemap-gap-table')");
+    expect(LIST_SITEMAP_GAP_SORT_SCRIPT).toContain('"lastSitemap":"last-sitemap"');
+    expect(LIST_SITEMAP_GAP_SORT_SCRIPT).toContain('"lastVerified":"last-verified"');
+    expect(LIST_SITEMAP_GAP_SORT_SCRIPT).toContain("field === 'lastSitemap' || field === 'lastVerified'");
+    expect(LIST_SITEMAP_GAP_SORT_SCRIPT).toContain("getAttribute('data-list-id')");
+
+    const rows = [
+      listSitemapGapRow({ listId: 'c', lastSitemapDate: '2026-11-20', lastVerifiedAt: '2026-11-30T00:00:00Z', numBooks: 20, numVoters: 200, numLikes: 9, numChanged: 3 }),
+      listSitemapGapRow({ listId: 'd', lastSitemapDate: '2026-11-20', lastVerifiedAt: '2026-11-30T00:00:00Z', numBooks: 20, numVoters: 200, numLikes: 9, numChanged: 3 }),
+      listSitemapGapRow({ listId: 'a', lastSitemapDate: '2026-11-01', lastVerifiedAt: '2026-11-29T00:00:00Z', numBooks: 10, numVoters: 300, numLikes: null, numChanged: 5 }),
+      listSitemapGapRow({ listId: 'b', lastSitemapDate: null, lastVerifiedAt: '2026-11-28T00:00:00Z', numBooks: 30, numVoters: 100, numLikes: 2, numChanged: 1 }),
+    ];
+    const html = renderListSitemapGapTable(rows);
+
+    interface FakeEl {
+      attrs: Record<string, string>;
+      getAttribute: (name: string) => string | null;
+      addEventListener: (type: string, fn: () => void) => void;
+      click: () => void;
+      querySelector: (selector: string) => FakeEl | null;
+      querySelectorAll: (selector: string) => FakeEl[];
+      appendChild: (child: FakeEl) => void;
+      rows: FakeEl[];
+      textContent: string;
+    }
+    function el(attrs: Record<string, string> = {}, options: { buttons?: FakeEl[]; tbody?: FakeEl } = {}): FakeEl {
+      const handlers: Array<() => void> = [];
+      const arrow: FakeEl = {
+        attrs: {}, getAttribute: () => null, addEventListener: () => {}, click: () => {},
+        querySelector: () => null, querySelectorAll: () => [], appendChild: () => {}, rows: [], textContent: '',
+      };
+      const node: FakeEl = {
+        attrs,
+        getAttribute: (name) => (name in attrs ? attrs[name] : null),
+        addEventListener: (_type, fn) => handlers.push(fn),
+        click: () => handlers.forEach((fn) => fn()),
+        querySelector: (selector) => (selector === 'tbody' ? (options.tbody ?? null) : selector === '.sort-arrow' ? arrow : null),
+        querySelectorAll: (selector) => (selector === '[data-sort]' ? (options.buttons ?? []) : []),
+        appendChild: (child) => {
+          const index = node.rows.indexOf(child);
+          if (index !== -1) node.rows.splice(index, 1);
+          node.rows.push(child);
+        },
+        rows: [],
+        textContent: '',
+      };
+      return node;
+    }
+
+    const buttons = [...html.matchAll(/data-sort="([^"]+)"/g)].map((match) => el({ 'data-sort': match[1] }));
+    const bodyRows = [...html.matchAll(/<tr data-list-id="([^"]+)"([^>]*)>/g)].map((match) => {
+      const attrs: Record<string, string> = { 'data-list-id': match[1] };
+      for (const attr of match[2].matchAll(/data-([a-z-]+)="([^"]*)"/g)) {
+        attrs[`data-${attr[1]}`] = attr[2];
+      }
+      return el(attrs);
+    });
+    expect(bodyRows).toHaveLength(4);
+
+    const tbody = el();
+    tbody.rows = bodyRows;
+    const table = el({ 'data-default-sort': 'lastSitemap' }, { buttons, tbody });
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => (selector === '#list-sitemap-gap-table' ? table : null),
+    };
+    try {
+      new Function(LIST_SITEMAP_GAP_SORT_SCRIPT)();
+      const order = () => tbody.rows.map((row) => row.attrs['data-list-id']);
+      const click = (field: string) => buttons.find((button) => button.attrs['data-sort'] === field)!.click();
+
+      expect(order()).toEqual(['c', 'd', 'a', 'b']);
+      click('lastSitemap');
+      expect(order()).toEqual(['a', 'c', 'd', 'b']);
+      click('lastSitemap');
+      expect(order()).toEqual(['c', 'd', 'a', 'b']);
+      click('lastVerified');
+      expect(order()).toEqual(['c', 'd', 'a', 'b']);
+      click('lastVerified');
+      expect(order()).toEqual(['b', 'a', 'c', 'd']);
+      click('numChanged');
+      expect(order()).toEqual(['a', 'c', 'd', 'b']);
+      click('numBooks');
+      expect(order()).toEqual(['b', 'c', 'd', 'a']);
+      click('numVoters');
+      expect(order()).toEqual(['a', 'c', 'd', 'b']);
+      click('numLikes');
+      expect(order()).toEqual(['c', 'd', 'b', 'a']);
+    } finally {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
   });
 
   it('sorts lists by the report field with nulls last', () => {
@@ -489,6 +1638,7 @@ describe('static publish', () => {
 
   it('reports when no lists matched', () => {
     expect(renderListTable([], 'numBooks')).toContain('No lists');
+    expect(renderListUpdatedTable([])).toContain('No lists');
     expect(renderListCreatorTable([])).toContain('No list creators');
   });
 
@@ -585,6 +1735,77 @@ describe('static publish', () => {
     expect(GENRE_SORT_SCRIPT).toContain("querySelector('#genre-stats')");
     expect(GENRE_SORT_SCRIPT).toContain(JSON.stringify(GENRE_SORT_ATTRIBUTES));
     expect(renderGenreStatsTable([], 'points')).toContain('No genres matched');
+  });
+
+  it('renders the genre similarity-tag report with genre, same-name tag and shelf links', () => {
+    const db = getDb();
+    const insertXref = db.prepare(
+      'INSERT INTO genre_tag_xref (genre_name, tag_name, kind) VALUES (?, ?, ?)',
+    );
+    insertXref.run('science-fiction', 'genre-science-fiction', 'similarity');
+    insertXref.run('science-fiction', 'sciencefiction', 'similarity');
+    insertXref.run('fantasy', 'mythic-fantasy', 'similarity');
+    // No book set for this tag -> the report must show n/a rather than 0%.
+    insertXref.run('fantasy', 'orphan-tag', 'similarity');
+    // Curated mappings must not leak into the similarity report.
+    insertXref.run('fantasy', 'fantasy', 'exact');
+    const insertTagBook = db.prepare(
+      'INSERT INTO tag_books (tag_name, book_id, position, shelved, harvested_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    const stamp = '2026-11-24T00:00:00.000Z';
+    for (const [tag, books] of [
+      ['science-fiction', ['1', '2', '3', '4']],
+      ['genre-science-fiction', ['1', '2', '3']],
+      ['sciencefiction', ['1', '2']],
+      ['fantasy', ['10', '11']],
+      ['mythic-fantasy', ['10', '11', '12']],
+    ] as [string, string[]][]) {
+      books.forEach((book, index) => insertTagBook.run(tag, book, index + 1, 100, stamp));
+    }
+    try {
+      expect(GENRE_SIMILARITY_TAGS_REPORT).toMatchObject({
+        id: 'genres/similarity-tags',
+        title: 'Genres — Similarity Tags',
+      });
+      const nav = renderNav(buildNav(), GENRE_SIMILARITY_TAGS_REPORT.id, '../');
+      expect(nav).toContain('href="../genres/similarity-tags.html"');
+      expect(nav).toContain('>Similarity Tags</a>');
+
+      const rows = loadGenreSimilarityTags();
+      expect(rows.map((row) => row.genre)).toEqual(['fantasy', 'science-fiction']);
+      expect(rows[0].tags).toEqual([
+        { tag: 'mythic-fantasy', pct: 66.67, overlap: 2, union: 3 },
+        { tag: 'orphan-tag', pct: null },
+      ]);
+      expect(rows[1].tags).toEqual([
+        { tag: 'genre-science-fiction', pct: 75, overlap: 3, union: 4 },
+        { tag: 'sciencefiction', pct: 50, overlap: 2, union: 4 },
+      ]);
+
+      const intro = renderGenreSimilarityTagsIntro(rows);
+      expect(intro).toContain('./tagPairings.sh --byGenre');
+      expect(intro).toContain('2 genres with 4 similarity tags');
+      expect(intro).toContain('Jaccard');
+      expect(renderGenreSimilarityTagsIntro([])).toContain('./tagPairings.sh --loadXref');
+
+      const html = renderGenreSimilarityTagsTable(rows);
+      expect(html).toContain('<th>Similarity tags</th>');
+      expect(html).toContain('https://www.goodreads.com/genres/science-fiction');
+      expect(html).toContain('https://www.goodreads.com/shelf/show/science-fiction');
+      expect(html).toContain('https://www.goodreads.com/shelf/show/genre-science-fiction');
+      expect(html).toContain('https://www.goodreads.com/shelf/show/sciencefiction');
+      expect(html).toContain('(75.0%)</span>');
+      expect(html).toContain('(66.7%)</span>');
+      expect(html).toContain('n/a</span>');
+      expect(html).toContain('(2)</span>');
+      expect(html).toContain('target="_blank" rel="noopener noreferrer"');
+      expect(renderGenreSimilarityTagsTable([])).toBe('');
+    } finally {
+      db.prepare("DELETE FROM genre_tag_xref WHERE genre_name IN ('science-fiction', 'fantasy')").run();
+      db.prepare(
+        "DELETE FROM tag_books WHERE tag_name IN ('science-fiction', 'genre-science-fiction', 'sciencefiction', 'fantasy', 'mythic-fantasy', 'orphan-tag')",
+      ).run();
+    }
   });
 
   it('builds 38 year reports from 2027 back to 1990', () => {
@@ -833,6 +2054,86 @@ describe('static publish', () => {
     }
   });
 
+  it('builds the tag-coverage report nav entry and links tags to shelves and genres', () => {
+    const db = getDb();
+    const stamp = '2026-11-20T00:00:00.000Z';
+    db.prepare('INSERT INTO genres (name, member_count, first_seen, last_updated) VALUES (?, ?, ?, ?)').run(
+      'fantasy',
+      10,
+      stamp,
+      stamp,
+    );
+    try {
+      expect(TAG_COVERAGE_REPORT).toMatchObject({ id: 'tags/coverage', title: 'Tag Coverage' });
+      expect(TAG_COVERAGE_REPORT_LIMIT).toBe(10_000);
+
+      const nav = renderNav(buildNav(), TAG_COVERAGE_REPORT.id, '../');
+      expect(nav).toContain('href="../tags/coverage.html"');
+      expect(nav).toContain('>Tag Coverage</a>');
+      expect(nav).toContain('class="active"');
+
+      const data = {
+        rows: [
+          {
+            tag: 'fantasy',
+            tagBooks: 600,
+            newBooks: 1200,
+            cumulative: 1200,
+            pct: 12.3,
+            avgRatings: 5432.4,
+          },
+          { tag: 'شعر', tagBooks: 949, newBooks: 100, cumulative: 1300, pct: 13.4 },
+          { tag: 'lts', tagBooks: 603, newBooks: 50, cumulative: 1350, pct: 13.9, avgRatings: 100 },
+        ],
+        totalBooks: 10_000,
+        totalTags: 3,
+        reachedFull: false,
+      };
+
+      const intro = renderTagCoverageIntro(data);
+      expect(intro).toContain('./tagCoverage.sh --limit 10,000');
+      expect(intro).toContain('10,000 unique books across 3 tags');
+      expect(intro).toContain('Stopped at the 10,000-tag cap');
+
+      const html = renderTagCoverageTable(data);
+      expect(html).toContain('<th class="num">Coverage %</th>');
+      expect(html).toContain('https://www.goodreads.com/shelf/show/fantasy');
+      expect(html).toContain('https://www.goodreads.com/genres/fantasy');
+      expect(html).toContain('>(genre)</a>');
+      expect(html).toContain('dir="ltr"');
+      expect(html).not.toContain('https://www.goodreads.com/genres/%D8%B4%D8%B9%D8%B1');
+      expect(html).toContain('5,432');
+      expect(html).toContain('8,800');
+      expect(html).toContain('12.3%');
+      expect(renderTagCoverageTable({ ...data, rows: [] })).toContain('Run a shelf-tag harvest first');
+    } finally {
+      db.prepare("DELETE FROM genres WHERE name = 'fantasy'").run();
+    }
+  });
+
+  it('loads tag coverage from tag_books using the greedy set-cover order', () => {
+    const db = getDb();
+    const stamp = '2026-11-20T00:00:00.000Z';
+    const insertTagBook = db.prepare(
+      'INSERT INTO tag_books (tag_name, book_id, position, shelved, harvested_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertTagBook.run('coverage-a', '1', 1, 100, stamp);
+    insertTagBook.run('coverage-a', '2', 2, 100, stamp);
+    insertTagBook.run('coverage-b', '3', 1, 100, stamp);
+    try {
+      const data = loadTagCoverageReportRows();
+      const a = data.rows.findIndex((row) => row.tag === 'coverage-a');
+      const b = data.rows.findIndex((row) => row.tag === 'coverage-b');
+      expect(a).toBeGreaterThanOrEqual(0);
+      expect(b).toBeGreaterThan(a);
+      expect(data.totalBooks).toBeGreaterThanOrEqual(3);
+      expect(data.totalTags).toBeGreaterThanOrEqual(2);
+      expect(data.reachedFull).toBe(true);
+    } finally {
+      db.prepare("DELETE FROM tag_books WHERE tag_name IN ('coverage-a', 'coverage-b')").run();
+    }
+  });
+
   it('renders a sortable tag-book table with ratings, avg rating and #tags', () => {
     const report = tagBookReportsByRanking('ratings').find((entry) => entry.tag === 'romance')!;
     const intro = renderTagBookIntro(report);
@@ -974,6 +2275,8 @@ describe('static publish', () => {
     expect(html).toContain('class="active"');
     expect(html).toContain('href="../book-id/ratings.html"');
     expect(html).toContain('href="../lists/most-books.html"');
+    expect(html).toContain(`href="../${LIST_UPDATED_REPORT.id}.html"`);
+    expect(html).toContain(LIST_UPDATED_REPORT.navLabel);
     expect(html).toContain('href="../lists/static-lists.html"');
     expect(html).toContain('Static Lists');
     expect(html).toContain('Creators with Most Lists');
@@ -1022,6 +2325,8 @@ describe('static publish', () => {
     expect(html).toContain('<summary class="nav-heading">Genres</summary>');
     expect(html).toContain('href="../tags/top-tags.html"');
     expect(html).toContain('href="../tags/first-page-books.html"');
+    expect(html).toContain('href="../tags/coverage.html"');
+    expect(html).toContain('href="../genres/similarity-tags.html"');
     expect(html).toContain('<details class="nav-section">\n<summary class="nav-heading">Tags</summary>');
   });
 
@@ -1042,7 +2347,190 @@ describe('static publish', () => {
     expect(html).toContain('.nav-section[open] > summary::before');
   });
 
-  it('renders author rows with Goodreads links and the entry attribute first', () => {
+  it('renders a self-referencing canonical URL when supplied', () => {
+    const html = renderPage({
+      title: 'Canonical test',
+      nav: buildNav(),
+      activeId: null,
+      rootPrefix: '../',
+      content: '<p>hello</p>',
+      generatedAt: '2026-11-11T12:34:56.789Z',
+      canonicalUrl: 'https://example.test/site/top-rated-year/2011.html',
+      description: 'English-language works published in 2011 & ranked by ratings.',
+    });
+    expect(html).toContain('<link rel="canonical" href="https://example.test/site/top-rated-year/2011.html">');
+    expect(html).toContain(
+      '<meta name="description" content="English-language works published in 2011 &amp; ranked by ratings.">',
+    );
+  });
+
+  it('renders a report note between the generated stamp and the report content', () => {
+    const html = renderPage({
+      title: 'Note test',
+      nav: buildNav(),
+      activeId: null,
+      rootPrefix: '../',
+      content: '<p>Existing intro.</p>',
+      generatedAt: '2026-11-11T12:34:56.789Z',
+      description: 'Existing description.',
+      reportNoteHtml: '<section class="report-note prose"><p>Note text.</p></section>',
+    });
+    const generated = html.indexOf('class="generated"');
+    const note = html.indexOf('<section class="report-note');
+    const intro = html.indexOf('Existing intro.');
+    expect(generated).toBeGreaterThanOrEqual(0);
+    expect(note).toBeGreaterThan(generated);
+    expect(intro).toBeGreaterThan(note);
+    expect(html).toContain('<meta name="description" content="Existing description.">');
+  });
+
+  it('builds canonical URLs and sitemap XML from generated file paths', () => {
+    expect(resolveSiteBaseUrl(' https://example.test/site/ ')).toBe('https://example.test/site');
+    expect(canonicalUrlForFile('/tmp/site/index.html', '/tmp/site', DEFAULT_SITE_BASE_URL)).toBe(
+      `${DEFAULT_SITE_BASE_URL}/`,
+    );
+    expect(canonicalUrlForFile('/tmp/site/top-rated-year/2011.html', '/tmp/site', DEFAULT_SITE_BASE_URL)).toBe(
+      `${DEFAULT_SITE_BASE_URL}/top-rated-year/2011.html`,
+    );
+
+    const xml = renderSitemap([`${DEFAULT_SITE_BASE_URL}/`, `${DEFAULT_SITE_BASE_URL}/about.html`]);
+    expect(xml).toBe(
+      '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+      `  <url><loc>${DEFAULT_SITE_BASE_URL}/</loc></url>\n` +
+      `  <url><loc>${DEFAULT_SITE_BASE_URL}/about.html</loc></url>\n` +
+      '</urlset>\n',
+    );
+  });
+
+  it('derives meta descriptions from report intros and builds curated leader text', () => {
+    expect(
+      deriveDescription(
+        '<p>Top &amp; <b>rated</b> books. Click a heading.</p><table><tr><td>ignored</td></tr></table>',
+        'Fallback',
+      ),
+    ).toBe('Top & rated books. Click a heading.');
+    expect(
+      deriveDescription(
+        '<p class="scope-toggle">View: <strong>All languages</strong> · <strong>English only</strong></p><p>Real report intro.</p>',
+        'Fallback',
+      ),
+    ).toBe('Real report intro.');
+    expect(describeScopeReport(BOOK_SCOPES[0], 'Top by Ratings', 'Ranked book IDs.')).toBe(
+      'Book ID — Top by Ratings: Ranked book IDs.',
+    );
+    expect(truncateDescription('alpha beta gamma delta', 13)).toBe('alpha beta…');
+    expect(compactRatings(4_500_000)).toBe('4.5M ratings');
+    expect(compactRatings(12_000)).toBe('12K ratings');
+    expect(compactRatings(950)).toBe('950 ratings');
+    expect(describeWithLeaders('Top authors by ratings.', ['Alice', 'Bob', 'Carol'])).toBe(
+      'Top authors by ratings. Led by Alice, Bob, and Carol.',
+    );
+    expect(describeWithLeaders('Top authors by ratings.', [])).toBe('Top authors by ratings.');
+  });
+
+  it('renders Dataset JSON-LD with provenance, canonical URL and measured variables', () => {
+    const html = renderDatasetJsonLd({
+      name: 'Top Rated by Year — 2011',
+      description: 'Top Goodreads books published in 2011.',
+      url: `${DEFAULT_SITE_BASE_URL}/top-rated-year/2011.html`,
+      dateModified: '2026-11-26T09:25:00.000Z',
+      variables: datasetVariablesFor('top-rated-year/2011'),
+      siteBaseUrl: DEFAULT_SITE_BASE_URL,
+    });
+    expect(html).toContain('<script type="application/ld+json">');
+
+    const json = html
+      .replace(/^<script type="application\/ld\+json">\n/, '')
+      .replace(/\n<\/script>$/, '');
+    const payload = JSON.parse(json);
+    expect(payload['@context']).toBe('https://schema.org');
+    expect(payload['@type']).toBe('Dataset');
+    expect(payload.name).toBe('Top Rated by Year — 2011');
+    expect(payload.url).toBe(`${DEFAULT_SITE_BASE_URL}/top-rated-year/2011.html`);
+    expect(payload['@id']).toBe(`${payload.url}#dataset`);
+    expect(payload.codeRepository).toBe('https://github.com/mjfmjfmjf/goodreads-list-monitor');
+    expect(payload.dateModified).toBe('2026-11-26T09:25:00.000Z');
+    expect(payload.description.length).toBeGreaterThanOrEqual(50);
+    expect(payload.creator).toMatchObject({
+      '@type': 'Person',
+      '@id': `${DEFAULT_SITE_BASE_URL}/creator.html#mitchell-j-friedman`,
+      name: 'Mitchell J. Friedman',
+    });
+    expect(payload.creator.url).toBe(`${DEFAULT_SITE_BASE_URL}/creator.html`);
+    expect(payload.creator.sameAs).toEqual([
+      'https://github.com/mjfmjfmjf',
+      'https://www.goodreads.com/user/show/970632-mitchell-friedman',
+      'https://www.linkedin.com/in/mitchelljfriedman/',
+    ]);
+    expect(payload.isAccessibleForFree).toBe(true);
+    expect(payload.license).toBe('https://creativecommons.org/licenses/by/4.0/');
+    expect(payload.isPartOf).toMatchObject({ '@type': 'Dataset', name: 'Goodreads Zeitgeist' });
+    expect(payload.variableMeasured.length).toBeGreaterThan(0);
+    expect(payload.variableMeasured[0]).toMatchObject({ '@type': 'PropertyValue' });
+    expect(datasetDescription('Short.').length).toBeGreaterThanOrEqual(50);
+  });
+
+  it('escapes angle brackets in Dataset JSON-LD so titles cannot close the script', () => {
+    const html = renderDatasetJsonLd({
+      name: '</script><img src=x onerror=alert(1)>',
+      description: 'Short.',
+      url: `${DEFAULT_SITE_BASE_URL}/index.html`,
+      dateModified: '2026-11-26T09:25:00.000Z',
+      variables: [{ name: 'Goodreads total ratings' }],
+      siteBaseUrl: DEFAULT_SITE_BASE_URL,
+      isRoot: true,
+    });
+    expect(html).not.toContain('</script><img');
+    expect(html).toContain('\\u003c/script\\u003e');
+    expect(html.match(/<\/script>/g)).toHaveLength(1);
+  });
+
+  it('maps report families to the variables their tables measure', () => {
+    expect(datasetVariablesFor('overall/about')).toEqual([]);
+    expect(datasetVariablesFor('overall').map((variable) => variable.name)).toContain('Goodreads total ratings');
+    expect(datasetVariablesFor('author/top-authors-by-ratings').map((variable) => variable.name)).toContain(
+      'Author total ratings',
+    );
+    expect(datasetVariablesFor('books/highest-vote-share').map((variable) => variable.name)).toContain('Vote share');
+    expect(datasetVariablesFor('book-id/highest-skewness-min-100k').map((variable) => variable.name)).toContain(
+      'Rating distribution skewness',
+    );
+    expect(datasetVariablesFor('top-rated-year/2011').map((variable) => variable.name)).toContain('Publication year');
+  });
+
+  it('builds the curated top-rated-year description with the leading book and ratings', () => {
+    const yearBook = (title: string, ratings: number, avgRating = 4.5): YearBook => ({
+      id: title,
+      title,
+      author: 'Author',
+      authorId: '1',
+      avgRating,
+      ratings,
+      year: 2011,
+    });
+
+    expect(
+      describeTopRatedYear(2011, [
+        yearBook('Short', 1_000),
+        yearBook('Divergent', 4_500_000),
+        yearBook('Fifty Shades of Grey', 3_700_000),
+        yearBook('The Song of Achilles', 2_100_000),
+      ]),
+    ).toBe(
+      'English-language works published in 2011 on Goodreads, ranked by total ratings. ' +
+      'Led by Divergent (4.5M ratings), Fifty Shades of Grey, and The Song of Achilles.',
+    );
+
+    const highest = describeHighestRatedYear(2011, [
+      yearBook('Best', 500_000, 4.7),
+      yearBook('Second', 100_000, 4.6),
+    ]);
+    expect(highest).toContain('ranked by average rating');
+    expect(highest).toContain('Led by Best (4.70 avg) and Second (4.60 avg).');
+  });
+
+  it('renders author rows with Goodreads links and every sortable column', () => {
     const authors = [
       author('1077326', {
         name: 'J.K. Rowling',
@@ -1053,13 +2541,113 @@ describe('static publish', () => {
         averageRating: '4.567',
       }),
     ];
-    const html = renderAuthorTable(authors, 'numRatings');
+    const html = renderAuthorTable(authors, 'numRatings', 'desc');
+    expect(html).toContain('id="author-table" data-default-sort="numRatings" data-default-direction="desc"');
+    expect(html).toContain('<th class="num rank-metric"><button type="button" class="sort-btn" data-sort="numRatings">Ratings');
+    for (const [field, label] of Object.entries({
+      numRatings: 'Ratings',
+      numReviews: 'Reviews',
+      numShelves: 'Shelves',
+      catalogPages: 'Catalog pages',
+      averageRating: 'Avg rating',
+    })) {
+      expect(html).toContain(`data-sort="${field}"`);
+      expect(html).toContain(`>${label} <span class="sort-arrow" aria-hidden="true"></span>`);
+    }
+    expect(html.indexOf('data-sort="numRatings"')).toBeLessThan(html.indexOf('data-sort="numReviews"'));
+    expect(html).toContain('data-author-id="1077326"');
+    expect(html).toContain('data-num-ratings="1234"');
+    expect(html).toContain('data-num-reviews="56"');
+    expect(html).toContain('data-num-shelves="7"');
+    expect(html).toContain('data-catalog-pages="8"');
+    expect(html).toContain('data-avg-rating="4.567"');
     expect(html).toContain('href="https://www.goodreads.com/author/show/1077326"');
     expect(html).toContain('J.K. Rowling');
-    expect(html).toContain('<th class="num">Ratings</th>');
-    expect(html.indexOf('Ratings')).toBeLessThan(html.indexOf('Reviews'));
-    expect(html).toContain('<td class="num">1,234</td>');
+    expect(html).toContain('<td class="num rank-metric">1,234</td>');
     expect(html).toContain('<td class="num">4.57</td>');
+    expect(renderAuthorTable(authors, 'averageRating', 'asc')).toContain('data-default-direction="asc"');
+  });
+
+  it('sorts the author table by every column with the client script', () => {
+    type FakeEl = {
+      attrs: Record<string, string>;
+      rows: FakeEl[];
+      textContent: string;
+      getAttribute: (name: string) => string | null;
+      addEventListener: (type: string, fn: () => void) => void;
+      click: () => void;
+      querySelector: (selector: string) => FakeEl | null;
+      querySelectorAll: (selector: string) => FakeEl[];
+      appendChild: (child: FakeEl) => void;
+    };
+    const leaf = (): FakeEl => ({
+      attrs: {}, rows: [], textContent: '', getAttribute: () => null,
+      addEventListener: () => {}, click: () => {}, querySelector: () => null,
+      querySelectorAll: () => [], appendChild: () => {},
+    });
+    const el = (attrs: Record<string, string> = {}, options: { buttons?: FakeEl[]; tbody?: FakeEl } = {}): FakeEl => {
+      const handlers: Array<() => void> = [];
+      const arrow = leaf();
+      const node: FakeEl = {
+        attrs,
+        rows: [],
+        textContent: '',
+        getAttribute: (name) => (name in attrs ? attrs[name] : null),
+        addEventListener: (_type, fn) => handlers.push(fn),
+        click: () => handlers.forEach((fn) => fn()),
+        querySelector: (selector) => (selector === 'tbody' ? (options.tbody ?? null) : selector === '.sort-arrow' ? arrow : null),
+        querySelectorAll: (selector) => (selector === '[data-sort]' ? (options.buttons ?? []) : []),
+        appendChild: (child) => {
+          const index = node.rows.indexOf(child);
+          if (index !== -1) node.rows.splice(index, 1);
+          node.rows.push(child);
+        },
+      };
+      return node;
+    };
+
+    expect(AUTHOR_SORT_SCRIPT).toContain(JSON.stringify(AUTHOR_SORT_ATTRIBUTES));
+    expect(AUTHOR_SORT_SCRIPT).toContain("querySelector('#author-table')");
+    expect(AUTHOR_SORT_SCRIPT).toContain('data-default-direction');
+
+    const authors = [
+      author('a', { numRatings: '10', numReviews: '1', numShelves: '1', catalogPages: 1, averageRating: '4.5' }),
+      author('b', { numRatings: '5', numReviews: '100', numShelves: '1', catalogPages: 9, averageRating: '3.5' }),
+      author('c', { numRatings: '1', numReviews: '2', numShelves: '50', catalogPages: 2, averageRating: '4.9' }),
+    ];
+    const html = renderAuthorTable(authors, 'numRatings', 'desc');
+    const buttons = [...html.matchAll(/data-sort="([^"]+)"/g)].map((match) => el({ 'data-sort': match[1] }));
+    const bodyRows = [...html.matchAll(/<tr data-author-id="([^"]+)"([^>]*)>/g)].map((match) => {
+      const attrs: Record<string, string> = { 'data-author-id': match[1] };
+      for (const attr of match[2].matchAll(/data-([a-z-]+)="([^"]*)"/g)) attrs[`data-${attr[1]}`] = attr[2];
+      return el(attrs);
+    });
+    expect(bodyRows).toHaveLength(3);
+    expect(buttons.map((button) => button.attrs['data-sort']).sort()).toEqual(
+      Object.keys(AUTHOR_SORT_ATTRIBUTES).sort(),
+    );
+
+    const tbody = el();
+    tbody.rows = bodyRows;
+    const table = el({ 'data-default-sort': 'numRatings', 'data-default-direction': 'desc' }, { buttons, tbody });
+    const originalDocument = (globalThis as { document?: unknown }).document;
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (selector: string) => (selector === '#author-table' ? table : null),
+    };
+    try {
+      new Function(AUTHOR_SORT_SCRIPT)();
+      const order = () => tbody.rows.map((row) => row.attrs['data-author-id']);
+      const click = (field: string) => buttons.find((button) => button.attrs['data-sort'] === field)!.click();
+      expect(order()).toEqual(['a', 'b', 'c']);
+      click('numReviews');
+      expect(order()).toEqual(['b', 'c', 'a']);
+      click('numReviews');
+      expect(order()).toEqual(['a', 'c', 'b']);
+      click('averageRating');
+      expect(order()).toEqual(['c', 'a', 'b']);
+    } finally {
+      (globalThis as { document?: unknown }).document = originalDocument;
+    }
   });
 
   it('reports when no authors matched', () => {
@@ -1731,6 +3319,108 @@ describe('static publish', () => {
     expect(html).toContain('Total books in cache</td><td class="num">5</td>');
   });
 
+  it('uses tuned, largest-first list histogram buckets', () => {
+    const books = buildListHistogramBuckets(LIST_BOOK_HISTOGRAM_BOUNDS);
+    const last = <T>(values: T[]): T => values[values.length - 1];
+    expect(books[0]).toMatchObject({ label: '>50k', min: 50000, max: null });
+    expect(last(books)).toMatchObject({ label: '<10', min: 0, max: 10 });
+    for (const label of ['10-25', '25-50', '50-100', '900-1k', '1k-2k', '10k-20k']) {
+      expect(books.map((b) => b.label)).toContain(label);
+    }
+
+    const voters = buildListHistogramBuckets(LIST_VOTER_HISTOGRAM_BOUNDS);
+    expect(voters[0].label).toBe('>100k');
+    expect(last(voters).label).toBe('<10');
+    const likes = buildListHistogramBuckets(LIST_LIKE_HISTOGRAM_BOUNDS);
+    expect(likes[0].label).toBe('>20k');
+    expect(last(likes).label).toBe('0');
+    expect(likes.map((b) => b.label)).toContain('1-9');
+    const creators = buildListHistogramBuckets(LIST_CREATOR_HISTOGRAM_BOUNDS);
+    expect(creators[0].label).toBe('>1k');
+    expect(last(creators).label).toBe('1');
+    expect(creators[creators.length - 2].label).toBe('2-9');
+  });
+
+  it('counts list metric values into the right buckets and excludes unknowns', () => {
+    const summary = buildListHistogram(
+      [0, 99, 100, 999, 1000, 50000, -1, 60000], [100, 1000, 50000, Infinity], 2,
+    );
+    expect(summary.buckets.map((b) => [b.label, b.count])).toEqual([
+      ['>50k', 2], ['1k-50k', 1], ['100-1k', 2], ['<100', 2],
+    ]);
+    expect(summary.total).toBe(7);
+    expect(summary.missing).toBe(3); // negative value + 2 rows without a value
+    expect(summary.minObserved).toBe(0);
+    expect(summary.maxObserved).toBe(60000);
+  });
+
+  it('handles a full-size list_meta without spreading values into Math.min', () => {
+    const values = Array.from({ length: 150_000 }, (_, i) => i % 1000);
+    const summary = buildListHistogram(values, [100, 1000, Infinity]);
+    expect(summary.total).toBe(150_000);
+    expect(summary.minObserved).toBe(0);
+    expect(summary.maxObserved).toBe(999);
+    expect(summary.buckets.reduce((n, b) => n + b.count, 0)).toBe(150_000);
+  });
+
+  it('builds all list histograms from raw list_meta-shaped rows', () => {
+    const data = buildListHistograms([
+      { numBooks: 1500, numVoters: 250000, numLikes: 75000, createdAt: '2015-06-01', creatorId: '1' },
+      { numBooks: null, numVoters: 10, numLikes: 0, createdAt: null, creatorId: '1' },
+      { numBooks: 50, numVoters: null, numLikes: 25, createdAt: '2020-01-01', creatorId: null },
+    ]);
+
+    expect(data.totalLists).toBe(3);
+    expect(data.books.total).toBe(2);
+    expect(data.books.missing).toBe(1);
+    expect(data.books.buckets.find((b) => b.label === '1k-2k')?.count).toBe(1);
+    expect(data.voters.buckets.find((b) => b.label === '>100k')?.count).toBe(1);
+    expect(data.likes.buckets.find((b) => b.label === '0')?.count).toBe(1);
+    expect(data.likes.buckets.find((b) => b.label === '25-50')?.count).toBe(1);
+    expect(data.likes.buckets.find((b) => b.label === '>20k')?.count).toBe(1);
+    expect(data.creators.total).toBe(1); // one distinct creator
+    expect(data.creators.missing).toBe(1); // one creator-less list
+    expect(data.creators.buckets.find((b) => b.label === '2-9')?.count).toBe(1);
+    expect(data.years).toEqual([{ year: 2015, count: 1 }, { year: 2020, count: 1 }]);
+    expect(data.unknownYears).toBe(1);
+  });
+
+  it('renders all four list histograms plus the created-year table on one page', () => {
+    const data = buildListHistograms([
+      { numBooks: 120, numVoters: 500, numLikes: 60, createdAt: '2012-03-04', creatorId: '7' },
+      { numBooks: null, numVoters: null, numLikes: null, createdAt: null, creatorId: null },
+    ]);
+    const html = renderListHistogramsPage(data);
+    for (const heading of ['Books', 'Voters', 'Likes', 'Creators', 'Created year']) {
+      expect(html).toContain(`<h2>${heading}</h2>`);
+    }
+    for (const id of [
+      'list-books-histogram', 'list-voters-histogram', 'list-likes-histogram',
+      'list-creators-histogram', 'list-created-year-histogram',
+    ]) {
+      expect(html).toContain(`<table id="${id}">`);
+    }
+    expect(html).toContain('<th>Books per list</th><th class="num">Lists</th>');
+    expect(html).toContain('<th>Lists per creator</th><th class="num">Lists</th>');
+    expect(html).toContain('<td>100-200</td><td class="num">1</td><td class="num">100.0%</td>');
+    expect(html).toContain('<td class="num">2012</td><td class="num">1</td>');
+    expect(html).toContain('<td>Unknown year</td><td class="num">1</td>');
+    expect(html).toContain('Total with books data</td><td class="num">1</td>');
+    expect(html).toContain('Observed range: 120 to 120. 1 row(s) excluded (no books value).');
+  });
+
+  it('builds created years with unknown dates separated', () => {
+    expect(buildListYearHistogram([
+      { numBooks: null, numVoters: null, numLikes: null, createdAt: '1999-12-31', creatorId: null },
+      { numBooks: null, numVoters: null, numLikes: null, createdAt: '2024-01-01T00:00:00.000Z', creatorId: null },
+      { numBooks: null, numVoters: null, numLikes: null, createdAt: null, creatorId: null },
+      { numBooks: null, numVoters: null, numLikes: null, createdAt: 'May 1st, 2013', creatorId: null },
+    ])).toEqual({
+      years: [{ year: 1999, count: 1 }, { year: 2024, count: 1 }],
+      unknownYears: 2,
+    });
+  });
+
   it('builds books-added buckets from books.first_seen like books-added-histogram', () => {
     const db = getDb();
     const ins = db.prepare(
@@ -1910,11 +3600,14 @@ describe('static publish', () => {
     insertDetail.run('12', 'Acme', '5', 0, 10, 1, 'French', 'Paperback', null, null, null, '2026-11-11T00:00:00.000Z');
 
     const insertListMeta = db.prepare(
-      'INSERT INTO list_meta (list_id, num_books, num_voters, created_at, creator_id, creator_name, num_likes, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      `INSERT INTO list_meta (
+        list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name,
+        num_likes, meta_missing, is_static, num_changed, last_changed, first_seen, last_seen
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
-    insertListMeta.run('100', 500, 100, '2010-01-01', '1', 'Alice', 20, '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
-    insertListMeta.run('200', 10, 5, '2020-01-01', '1', 'Alice', null, '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
-    insertListMeta.run('300', 50, 10, '2015-06-01', null, 'deleted user', 3, '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
+    insertListMeta.run('100', 500, 100, '2010-01-01', 'January 1st, 2010', '1', 'Alice', 20, 0, 0, 2, '2026-11-21T00:00:00.000Z', '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
+    insertListMeta.run('200', 10, 5, '2020-01-01', 'January 1st, 2020', '1', 'Alice', null, 0, 0, 0, null, '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
+    insertListMeta.run('300', 50, 10, '2015-06-01', null, null, 'deleted user', 3, 0, 1, 1, '2026-11-20T00:00:00.000Z', '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z');
 
     const insertListScrape = db.prepare(
       'INSERT INTO list_scrapes (list_id, list_name, first_scraped, last_scraped, num_scraped, num_books_scraped) VALUES (?, ?, ?, ?, ?, ?)',
@@ -1922,6 +3615,34 @@ describe('static publish', () => {
     insertListScrape.run('100', 'Big List', '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z', 1, 500);
     insertListScrape.run('200', 'New List', '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z', 1, 10);
     insertListScrape.run('300', 'No Creator List', '2026-11-11T00:00:00.000Z', '2026-11-11T00:00:00.000Z', 1, 50);
+    db.prepare('UPDATE list_scrapes SET reachable_capped = 1 WHERE list_id = ?').run('100');
+
+    const insertListBook = db.prepare(
+      'INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    );
+    const seen = '2026-11-11T00:00:00.000Z';
+    insertListBook.run('100', '10', seen, seen, null, 32, 3070, 1, 1);
+    insertListBook.run('100', '11', seen, seen, null, 4, 1200, 2, 2);
+    insertListBook.run('100', '12', seen, seen, null, 101, 900, 3, 3); // votes > ratings
+    insertListBook.run('200', '10', seen, seen, null, 3, 900, 1, 1);
+
+    db.prepare(`
+      INSERT INTO list_sitemap_snapshots (snapshot_date, shard_count, entries, first_seen_at, completed_at, status)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run('2026-11-21', 3, 100, '2026-11-21T00:00:00.000Z', '2026-11-21T01:00:00.000Z', 'done');
+    const insertSitemapList = db.prepare(`
+      INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+      VALUES (?, ?, ?, ?)
+    `);
+    insertSitemapList.run('100', '2026-11-14', '2026-11-14', '2026-11-14T00:00:00.000Z');
+    insertSitemapList.run('300', '2026-11-21', '2026-11-21', '2026-11-21T00:00:00.000Z');
+    const insertListCheck = db.prepare(`
+      INSERT INTO list_checks (list_id, checked_at, source, outcome, http_status, error, last_verified_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertListCheck.run('100', '2026-11-22T00:00:00.000Z', 'sitemap_gap_checker', 'ok', 200, null, '2026-11-22T00:00:00.000Z');
+    insertListCheck.run('200', '2026-11-22T00:00:00.000Z', 'sitemap_gap_checker', 'ok', 200, null, '2026-11-22T00:00:00.000Z');
+    insertListCheck.run('300', '2026-11-22T00:00:00.000Z', 'sitemap_gap_checker', 'ok', 200, null, '2026-11-22T00:00:00.000Z');
 
     const insertTagBook = db.prepare(
       'INSERT INTO tag_books (tag_name, book_id, position, shelved, harvested_at) VALUES (?, ?, ?, ?, ?)',
@@ -1953,15 +3674,128 @@ describe('static publish', () => {
       tagStamp,
       tagStamp,
     );
+    db.prepare('INSERT INTO genre_tag_xref (genre_name, tag_name, kind) VALUES (?, ?, ?)').run(
+      'fantasy',
+      'mythic-fantasy',
+      'similarity',
+    );
 
     const out = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-e2e-'));
     const read = (relative: string): string => fs.readFileSync(path.join(out, relative), 'utf8');
 
     try {
-      await runPublishSite({ out, limit: '10' });
+      await runPublishSite({ out, limit: '10', siteBaseUrl: DEFAULT_SITE_BASE_URL });
 
       expect(fs.existsSync(path.join(out, 'index.html'))).toBe(true);
       expect(read('index.html')).toContain('td.date, th.date { white-space:nowrap;');
+      expect(read('index.html')).toContain('<a href="about.html">About this project</a>');
+      expect(read('index.html')).toContain('<a href="creator.html">About the Creator</a>');
+      expect(read('index.html')).toContain(`<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/">`);
+      expect(read('about.html')).toContain(`<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/about.html">`);
+      expect(read('creator.html')).toContain(`<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/creator.html">`);
+      expect(read('top-rated-year/2011.html')).toContain(
+        `<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/top-rated-year/2011.html">`,
+      );
+
+      for (const page of [
+        'author/top-authors-by-ratings.html',
+        'top-rated-year/2011.html',
+        'works-en/lowest-skewness-min-10k.html',
+      ]) {
+        const html = read(page);
+        expect(html, `${page} needs a report note`).toContain('<section class="report-note prose">');
+        expect(html, `${page} has an unresolved placeholder`).not.toContain('{{');
+      }
+      for (const report of AUTHOR_REPORTS) {
+        const html = read(`${report.id}.html`);
+        expect(html, `${report.id} needs the sortable author table`).toContain('id="author-table"');
+        expect(html).toContain(`data-default-sort="${report.sortBy}"`);
+        for (const field of Object.keys(AUTHOR_SORT_ATTRIBUTES)) {
+          expect(html, `${report.id} needs ${field}`).toContain(`data-sort="${field}"`);
+        }
+        expect(html).toContain(JSON.stringify(AUTHOR_SORT_ATTRIBUTES));
+      }
+      const notedYear = read('top-rated-year/2011.html');
+      expect(notedYear.indexOf('<section class="report-note')).toBeGreaterThan(notedYear.indexOf('class="generated"'));
+      expect(notedYear.indexOf('<section class="report-note')).toBeLessThan(
+        notedYear.indexOf('<p>English-language works published in 2011'),
+      );
+      expect(notedYear).toContain('2011');
+
+      const sitemap = read('sitemap.xml');
+      expect(sitemap).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+      expect(sitemap).toContain('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">');
+      const htmlFiles: string[] = [];
+      const collectHtml = (dir: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) collectHtml(full);
+          else if (entry.name.endsWith('.html')) htmlFiles.push(path.relative(out, full).split(path.sep).join('/'));
+        }
+      };
+      collectHtml(out);
+      expect(htmlFiles.length).toBeGreaterThan(0);
+      const descriptions = new Set<string>();
+      const datasetIds = new Set<string>();
+      for (const relative of htmlFiles) {
+        const url = relative === 'index.html'
+          ? `${DEFAULT_SITE_BASE_URL}/`
+          : `${DEFAULT_SITE_BASE_URL}/${relative}`;
+        expect(sitemap).toContain(`<loc>${url}</loc>`);
+        const html = read(relative);
+        const description = html.match(/<meta name="description" content="([^"]*)">/);
+        expect(description, `${relative} needs a meta description`).not.toBeNull();
+        descriptions.add(description![1]);
+
+        const jsonLd = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+        if (relative === 'about.html' || relative === 'creator.html') {
+          expect(jsonLd, `${relative} is not a dataset`).toBeNull();
+          continue;
+        }
+        expect(jsonLd, `${relative} needs Dataset JSON-LD`).not.toBeNull();
+        const dataset = JSON.parse(jsonLd![1]);
+        expect(dataset['@type']).toBe('Dataset');
+        expect(dataset.name).toBeTruthy();
+        expect(dataset.description.length).toBeGreaterThanOrEqual(50);
+        expect(dataset.url).toBe(url);
+        expect(dataset['@id']).toBe(`${url}#dataset`);
+        expect(dataset.codeRepository).toBe('https://github.com/mjfmjfmjf/goodreads-list-monitor');
+        expect(dataset.dateModified).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+        expect(dataset.creator.name).toBe('Mitchell J. Friedman');
+        expect(dataset.creator['@id']).toBe(`${DEFAULT_SITE_BASE_URL}/creator.html#mitchell-j-friedman`);
+        expect(dataset.creator.url).toBe(`${DEFAULT_SITE_BASE_URL}/creator.html`);
+        expect(dataset.creator.sameAs).toEqual([
+          'https://github.com/mjfmjfmjf',
+          'https://www.goodreads.com/user/show/970632-mitchell-friedman',
+          'https://www.linkedin.com/in/mitchelljfriedman/',
+        ]);
+        expect(dataset.isAccessibleForFree).toBe(true);
+        expect(dataset.license).toBe('https://creativecommons.org/licenses/by/4.0/');
+        expect(dataset.variableMeasured.length).toBeGreaterThan(0);
+        datasetIds.add(dataset['@id']);
+      }
+      expect(descriptions.size).toBe(htmlFiles.length);
+      expect(datasetIds.size).toBe(htmlFiles.length - 2);
+      expect((sitemap.match(/<url>/g) ?? []).length).toBe(htmlFiles.length);
+
+      expect(read('top-rated-year/2011.html')).toContain(
+        '<meta name="description" content="English-language works published in 2011 on Goodreads, ranked by total ratings.">',
+      );
+      expect(read('author/top-authors-by-ratings.html')).toContain('Led by Bob');
+
+      const about = read('about.html');
+      expect(about).toContain(ABOUT_REPORT.title);
+      expect(about).toContain('<article class="prose">');
+      expect(about).toContain('href="https://github.com/mjfmjfmjf/goodreads-list-monitor"');
+      expect(about).toContain('href="index.html"');
+
+      const creator = read('creator.html');
+      expect(creator).toContain(CREATOR_REPORT.title);
+      expect(creator).toContain('<article class="prose">');
+      // docs/CREATOR.md is user-editable; assert that it rendered prose without
+      // pinning the test to specific copy or a paragraph count.
+      expect(creator.match(/<p>/g)?.length).toBeGreaterThan(0);
+      expect(creator).toContain('href="index.html"');
 
       const avgHistogram = read('book-id/avg-ratings-histogram-min-100k.html');
       for (const step of AVG_RATING_HISTOGRAM_STEPS) {
@@ -2177,6 +4011,78 @@ describe('static publish', () => {
       expect(mostBooks.indexOf('Big List')).toBeLessThan(mostBooks.indexOf('No Creator List'));
       expect(mostBooks.indexOf('No Creator List')).toBeLessThan(mostBooks.indexOf('New List'));
 
+      const mostListBooks = read('books/most-lists.html');
+      expect(mostListBooks).toContain(LEGACY_BOOK_LIST_REPORTS[0].title);
+      expect(mostListBooks).toContain('<table id="book-list-most-lists-table" data-default-sort="lists">');
+      expect(mostListBooks).toContain('data-sort="ratings"');
+      expect(mostListBooks).toContain('Click a column heading to sort.');
+      expect(mostListBooks).toContain(`document.querySelector('table[id^="book-list-"]')`);
+      expect(mostListBooks).toContain('4 active list-book memberships');
+      expect(mostListBooks).toContain("Goodreads' reachable 100-page cap");
+      expect(mostListBooks).toContain('https://www.goodreads.com/book/show/10');
+      expect(mostListBooks.indexOf('Alpha')).toBeLessThan(mostListBooks.indexOf('Beta'));
+
+      const mostListVotes = read('books/most-list-votes.html');
+      expect(mostListVotes).toContain('<table id="book-list-most-list-votes-table" data-default-sort="votes">');
+      expect(mostListVotes).toContain('data-sort="ratings"');
+      expect(mostListVotes).toContain(`document.querySelector('table[id^="book-list-"]')`);
+      expect(mostListVotes).toContain('same voter on two lists counts twice');
+      expect(mostListVotes).toContain('35');
+      expect(mostListVotes.indexOf('Alpha')).toBeLessThan(mostListVotes.indexOf('Beta'));
+
+      const mostListsUnder = read('books/most-lists-under-1000-ratings.html');
+      expect(mostListsUnder).toContain('fewer than 1,000 cached Goodreads ratings');
+      expect(mostListsUnder).toContain('<table id="book-list-most-lists-under-1000-ratings-table" data-default-sort="lists">');
+      expect(mostListsUnder).toContain('Gamma');
+      expect(mostListsUnder).not.toContain('Alpha');
+      const mostListsPlus = read('books/most-lists-1000-plus-ratings.html');
+      expect(mostListsPlus).toContain('1,000 or more cached Goodreads ratings');
+      expect(mostListsPlus).toContain('<table id="book-list-most-lists-1000-plus-ratings-table" data-default-sort="lists">');
+      expect(mostListsPlus.indexOf('Alpha')).toBeLessThan(mostListsPlus.indexOf('Beta'));
+      expect(mostListsPlus).not.toContain('Gamma');
+      const mostVotesUnder = read('books/most-list-votes-under-1000-ratings.html');
+      expect(mostVotesUnder).toContain('<table id="book-list-most-list-votes-under-1000-ratings-table" data-default-sort="votes">');
+      expect(mostVotesUnder).toContain('Gamma');
+      expect(mostVotesUnder).not.toContain('Alpha');
+      const mostVotesPlus = read('books/most-list-votes-1000-plus-ratings.html');
+      expect(mostVotesPlus).toContain('1,000 or more cached Goodreads ratings');
+      expect(mostVotesPlus).toContain('<table id="book-list-most-list-votes-1000-plus-ratings-table" data-default-sort="votes">');
+      expect(mostVotesPlus).toContain('35');
+      expect(mostVotesPlus).not.toContain('Gamma');
+
+      const highestScore = read('books/highest-list-score.html');
+      expect(highestScore).toContain('<table id="book-list-highest-list-score-table">');
+      expect(highestScore).toContain('not a cross-list normalized ranking');
+      expect(highestScore).toContain('data-book-id="10" data-list-id="100"');
+      expect(highestScore).toContain('3,070');
+      expect(highestScore).toContain('Big List');
+
+      const highestShare = read('books/highest-vote-share.html');
+      expect(highestShare).toContain('<table id="book-list-highest-vote-share-table">');
+      expect(highestShare).toContain('shares do not sum to 100%');
+      expect(highestShare).toContain('32.0%');
+      expect(highestShare).toContain('4.0%');
+      expect(highestShare.indexOf('Alpha')).toBeLessThan(highestShare.indexOf('Beta'));
+
+      const votesVsRatings = read('books/votes-vs-ratings.html');
+      expect(votesVsRatings).toContain('<table id="book-list-votes-vs-ratings-table" data-default-sort="lists">');
+      expect(votesVsRatings).toContain('One row per book');
+      expect(votesVsRatings).toContain('Votes are summed across those lists');
+      expect(votesVsRatings).toContain('data-sort="ratings"');
+      expect(votesVsRatings).toContain('data-ratings="100"');
+      expect(votesVsRatings).toContain('data-lists="1"');
+      expect(votesVsRatings).toContain('data-votes="101"');
+      expect(votesVsRatings).not.toContain('data-list-id=');
+      expect(votesVsRatings).toContain(`document.querySelector('table[id^="book-list-"]')`);
+
+      const highRank = read('books/high-rank-on-popular-lists.html');
+      expect(highRank).toContain('list(s) have metadata loaded with at least 1,000 books and 1,000 voters');
+      expect(highRank).toContain('of those have fresh metadata and a tracked membership in the top 1%');
+      expect(highRank).toContain('older scrapes cannot be reconstructed');
+      expect(highRank).toContain('Click a column heading to sort.');
+      expect(highRank).toContain(`document.querySelector('table[id^="book-list-"]')`);
+      expect(highRank).toContain('data-default-sort');
+
       const mostLikes = read('lists/most-likes.html');
       expect(mostLikes).toContain('Based on 2 lists with likes data (of 3 lists).');
       expect(mostLikes).toContain('Big List');
@@ -2186,6 +4092,54 @@ describe('static publish', () => {
 
       const latest = read('lists/latest-created.html');
       expect(latest.indexOf('New List')).toBeLessThan(latest.indexOf('Big List'));
+
+      const histograms = read('lists/histograms.html');
+      expect(histograms).toContain(LIST_HISTOGRAMS_REPORT.title);
+      for (const id of [
+        'list-books-histogram', 'list-voters-histogram', 'list-likes-histogram',
+        'list-creators-histogram', 'list-created-year-histogram',
+      ]) {
+        expect(histograms).toContain(`<table id="${id}">`);
+      }
+      expect(histograms).toContain('Distribution of 3 lists with metadata.');
+      expect(histograms).toContain('<td>100-200</td><td class="num">1</td>');
+      expect(histograms).toContain('<td class="num">2010</td><td class="num">1</td>');
+      expect(histograms).toContain('<td class="num">2015</td><td class="num">1</td>');
+      expect(histograms).toContain('<td class="num">2020</td><td class="num">1</td>');
+
+      const updated = read('lists/most-recently-updated.html');
+      expect(updated).toContain(LIST_UPDATED_REPORT.title);
+      expect(updated).toContain('New and never-changed lists are excluded.');
+      expect(updated).toContain('<table id="list-updated-table" data-default-sort="lastChanged">');
+      expect(updated).toContain('Click a column heading to sort.');
+      expect(updated).toContain('data-sort="numChanged"');
+      expect(updated).toContain('data-sort="numBooks"');
+      expect(updated).toContain('data-sort="numVoters"');
+      expect(updated).toContain('data-sort="numLikes"');
+      expect(updated).not.toContain('Created (raw)');
+      expect(updated).not.toContain('First seen');
+      expect(updated).not.toContain('Last seen');
+      expect(updated).toContain('https://www.goodreads.com/list/show/100');
+      expect(updated).toContain('https://www.goodreads.com/list/created/1');
+      expect(updated).toContain('data-last-changed="2026-11-21T00:00:00.000Z" data-changes="2" data-books="500" data-voters="100" data-likes="20"');
+      expect(updated.indexOf('Big List')).toBeLessThan(updated.indexOf('No Creator List'));
+      expect(updated).not.toContain('>New List</a>');
+      expect(updated).toContain(`querySelector('#list-updated-table')`);
+
+      const missing = read('lists/missing-from-sitemap.html');
+      expect(missing).toContain(LIST_SITEMAP_GAP_REPORT.title);
+      expect(missing).toContain('Against the 2026-11-21 sitemap');
+      expect(missing).toContain('30 days');
+      expect(missing).toContain('0 flaky lists are withheld');
+      expect(missing).toContain('<table id="list-sitemap-gap-table" data-default-sort="lastSitemap">');
+      expect(missing).toContain(`querySelector('#list-sitemap-gap-table')`);
+      expect(missing).toContain('data-sort="lastVerified"');
+      expect(missing).toContain('data-last-sitemap="2026-11-14"');
+      expect(missing).toContain('data-last-sitemap=""');
+      expect(missing).toContain('https://www.goodreads.com/list/show/100');
+      expect(missing).toContain('Big List');
+      expect(missing).toContain('New List');
+      expect(missing).not.toContain('No Creator List');
 
       const creators = read('lists/creators-most-lists.html');
       expect(creators).toContain('Alice');
@@ -2210,6 +4164,14 @@ describe('static publish', () => {
       expect(genres).toContain('https://www.goodreads.com/genres/romance');
       expect(genres).toContain("querySelector('#genre-stats')");
       expect(genres).not.toContain('https://www.goodreads.com/shelf/show/fantasy');
+
+      const similarityTags = read('genres/similarity-tags.html');
+      expect(similarityTags).toContain(GENRE_SIMILARITY_TAGS_REPORT.title);
+      expect(similarityTags).toContain('https://www.goodreads.com/genres/fantasy');
+      expect(similarityTags).toContain('https://www.goodreads.com/shelf/show/fantasy');
+      expect(similarityTags).toContain('https://www.goodreads.com/shelf/show/mythic-fantasy');
+      expect(similarityTags).toContain('<th>Similarity tags</th>');
+      expect(similarityTags).toContain('n/a</span>');
 
       const year2024 = read('year/2024.html');
       expect(year2024).toContain('https://www.goodreads.com/book/show/20');
@@ -2247,6 +4209,12 @@ describe('static publish', () => {
       expect(topTags).toContain('https://www.goodreads.com/list/tag/romance');
       expect(topTags).toContain('https://www.goodreads.com/genres/fantasy');
       expect(topTags).not.toContain('https://www.goodreads.com/list/tag/to-read');
+
+      const tagCoverage = read('tags/coverage.html');
+      expect(tagCoverage).toContain('<title>Tag Coverage');
+      expect(tagCoverage).toContain('<th class="num">Coverage %</th>');
+      expect(tagCoverage).toContain('https://www.goodreads.com/shelf/show/romance');
+      expect(tagCoverage).toContain('100.0%');
 
       const tagRomance = read('tags/romance.html');
       expect(tagRomance).toContain('https://www.goodreads.com/list/tag/romance');
@@ -2337,12 +4305,18 @@ describe('static publish', () => {
         '25',
       );
       db.prepare('DELETE FROM authors WHERE id IN (?, ?, ?)').run('1', '2', '3');
+      db.prepare("DELETE FROM list_books WHERE list_id IN ('100', '200', '300')").run();
+      db.prepare('DELETE FROM list_check_events WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
+      db.prepare('DELETE FROM list_checks WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
+      db.prepare('DELETE FROM list_sitemap_lists WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
+      db.prepare("DELETE FROM list_sitemap_snapshots WHERE snapshot_date = '2026-11-21'").run();
       db.prepare('DELETE FROM list_meta WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
       db.prepare('DELETE FROM list_scrapes WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
       db.prepare('DELETE FROM list_tags WHERE list_id IN (?, ?, ?)').run('100', '200', '300');
       db.prepare("DELETE FROM tag_books WHERE tag_name IN ('romance', 'fantasy')").run();
       db.prepare("DELETE FROM shelf_tag_directory WHERE tag_name IN ('to-read', 'romance', 'fantasy')").run();
       db.prepare("DELETE FROM genres WHERE name = 'fantasy'").run();
+      db.prepare("DELETE FROM genre_tag_xref WHERE genre_name = 'fantasy'").run();
     }
   });
 

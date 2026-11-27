@@ -213,12 +213,12 @@ describe('runFieldCoverage', () => {
     const now = '2026-11-09T00:00:00Z';
     const ins = db.prepare(
       `INSERT INTO list_meta
-         (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, first_seen, last_seen)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (list_id, num_books, num_voters, created_at, created_at_raw, creator_id, creator_name, num_likes, num_changed, last_changed, first_seen, last_seen)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
-    ins.run('1', 10, 2, '2013-05-01', 'May 1st, 2013', 'u1', 'Alice', 5, now, now);
-    ins.run('2', 20, 4, '2015-01-01', 'January 1st, 2015', 'u2', 'Bob', 0, now, now);
-    ins.run('3', 30, 6, '2020-12-31', null, 'u1', 'Alice', null, now, now);
+    ins.run('1', 10, 2, '2013-05-01', 'May 1st, 2013', 'u1', 'Alice', 5, 0, null, now, now);
+    ins.run('2', 20, 4, '2015-01-01', 'January 1st, 2015', 'u2', 'Bob', 0, 2, '2026-11-08T00:00:00Z', now, now);
+    ins.run('3', 30, 6, '2020-12-31', null, 'u1', 'Alice', null, 4, '2026-11-09T00:00:00Z', now, now);
 
     chalk.level = 0;
     const out = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -261,6 +261,54 @@ describe('runFieldCoverage', () => {
     expect(numLikes).toContain('max 5');
     expect(numLikes).toContain('avg 2.5');
     expect(numLikes).toContain('2 distinct');
+
+    const numChanged = lines.find((l) => l.startsWith('  num_changed'))!;
+    expect(numChanged).toContain('min 0');
+    expect(numChanged).toContain('max 4');
+    expect(numChanged).toContain('avg 2.0');
+    expect(numChanged).toContain('3 distinct');
+
+    const lastChanged = lines.find((l) => l.startsWith('  last_changed'))!;
+    expect(lastChanged).toContain('66.7%');
+    expect(lastChanged).toContain('(1 missing)');
+    expect(lastChanged).toContain('min 2026-11-08T00:00:00Z');
+    expect(lastChanged).toContain('max 2026-11-09T00:00:00Z');
+    expect(lastChanged).toContain('2 distinct');
+  });
+
+  it('reports the per-list sitemap membership ledger', async () => {
+    const db = getDb();
+    const firstId = 'coverage-sitemap-1';
+    const secondId = 'coverage-sitemap-2';
+    try {
+      db.exec('DELETE FROM list_sitemap_lists;');
+      const ins = db.prepare(
+        'INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod) VALUES (?, ?, ?, ?)'
+      );
+      ins.run(firstId, '2026-11-14', '2026-11-21', '2026-11-21T12:00:00+02:00');
+      ins.run(secondId, '2026-11-15', '2026-11-20', null);
+
+      chalk.level = 0;
+      const out = vi.spyOn(console, 'log').mockImplementation(() => {});
+      await runFieldCoverage();
+      const lines = out.mock.calls.map((c) => c.join(' '));
+      out.mockRestore();
+
+      expect(lines.some((l) => l.includes('List sitemap membership'))).toBe(true);
+      expect(lines.find((l) => l.includes('sitemap lists'))).toContain('2');
+      const first = lines.find((l) => l.includes('first sitemap span'))!;
+      expect(first).toContain('2026-11-14');
+      expect(first).toContain('2026-11-15');
+      const last = lines.find((l) => l.includes('last sitemap span'))!;
+      expect(last).toContain('2026-11-20');
+      expect(last).toContain('2026-11-21');
+      const lastmod = lines.find((l) => l.startsWith('  last_sitemap_lastmod'))!;
+      expect(lastmod).toContain('50.0%');
+      expect(lastmod).toContain('min 2026-11-21T12:00:00+02:00');
+      expect(lastmod).toContain('max 2026-11-21T12:00:00+02:00');
+    } finally {
+      db.prepare('DELETE FROM list_sitemap_lists WHERE list_id IN (?, ?)').run(firstId, secondId);
+    }
   });
 
   it('reports author slugs, the shelf directory snapshot and work-level shelves', async () => {
@@ -332,6 +380,18 @@ describe('table accounting', () => {
     const covered = new Set<string>([...REPORTED_TABLES, ...IGNORED_TABLES]);
     expect(schemaTables.filter(t => !covered.has(t))).toEqual([]);
     for (const t of REPORTED_TABLES) expect([...IGNORED_TABLES]).not.toContain(t);
+
+    // Sitemap membership is report-facing; snapshot/check bookkeeping is not.
+    expect(REPORTED_TABLES).toContain('list_sitemap_lists');
+    expect(IGNORED_TABLES).not.toContain('list_sitemap_lists');
+    for (const t of ['list_sitemap_snapshots', 'list_checks', 'list_check_events']) {
+      expect(IGNORED_TABLES).toContain(t);
+      expect(REPORTED_TABLES).not.toContain(t);
+    }
+    // Legacy/work-level tag tables keep their existing status.
+    expect(REPORTED_TABLES).toContain('work_tag_books');
+    expect(REPORTED_TABLES).toContain('list_tag_walks');
+    expect(IGNORED_TABLES).not.toContain('work_tag_books');
   });
 
   it('actually queries every table it claims to report', () => {

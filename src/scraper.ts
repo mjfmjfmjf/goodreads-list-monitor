@@ -7,6 +7,9 @@ import path from 'path';
 import { delay, fetchWithRetry, formatDate, httpCallInfo, isConnectivityError, isDbLockError, parseDelayRange } from './utils.ts';
 import { loadConfig, syncAuthorsToCache, getAuthor, getAuthorById, upsertAuthorById, upsertAuthorSlug, updateAuthorStats, mergeBooksFromAuthorPage, upsertTagBooks, recordAuthorScrapeFailure, clearAuthorScrapeFailure, loadAuthorScrapeFailure, AUTHOR_FAIL_LIMIT, persistShelfPageCount, upsertListTags, upsertListMeta } from './storage.ts';
 import type { AuthorStats, AuthorCredit, ListMeta } from './storage.ts';
+import { globalListPosition, markListBooksReconciled, reconcileListBooks, upsertListBooks } from './listBooks.ts';
+import { parseListPagination } from './listPagination.ts';
+import { parseListTitle } from './listPageTitle.ts';
 import type { AxiosResponse } from 'axios';
 
 let structuralWarningIssued = false;
@@ -74,13 +77,30 @@ export function cleanScrapedText(raw: string): string {
   return raw.replace(/\s+/g, ' ').trim();
 }
 
+// The vote line can sit outside the title cell's .greyText.smallText element,
+// so read it from the whole list row (same approach as the browser parser).
+export function parseListBookVoteMetrics(rowText: string): { votes?: number; score?: number } {
+  const votesMatch = rowText.match(/(\d[\d,]*)\s+(?:people|person)\s+voted/i);
+  const scoreMatch = rowText.match(/score:\s*(\d[\d,]*)/i);
+  const votesNum = votesMatch ? parseInt(votesMatch[1].replace(/,/g, ''), 10) : NaN;
+  const scoreNum = scoreMatch ? parseInt(scoreMatch[1].replace(/,/g, ''), 10) : NaN;
+  return {
+    votes: Number.isFinite(votesNum) ? votesNum : undefined,
+    score: Number.isFinite(scoreNum) ? scoreNum : undefined,
+  };
+}
+
 export interface BookMetadata {
   id: string;
   title: string;
   author: string;
   authorId?: string;
   authorSlug?: string; // e.g. "1077326.J_K_Rowling"
+  // Counted row ordinal on this page (1-based), not the displayed td.number.
   position: number;
+  reportedRank?: number;
+  votes?: number;
+  score?: number;
   ratings: string;
   avgRating?: string;
   published: string;
@@ -91,6 +111,70 @@ export interface BookMetadata {
   // Groups all editions of a work under one key (from the book page's
   // /work/editions/ link). Absent on list/shelf/author-page rows.
   workId?: string;
+}
+
+// Each list row renders two .bookTitle anchors (cover link + text link), so
+// iterating anchors counts every book twice and produces overlapping counted
+// positions. Resolve one book per itemscope row and take the first title anchor.
+// Browser walks use the same row model (see parseListBooks in listPageParse.ts).
+export function parseListBookPage(html: string, page: number): BookMetadata[] {
+  const $ = cheerio.load(html);
+  const $votesRows = $('#all_votes tr[itemscope]');
+  const $rows = $votesRows.length > 0 ? $votesRows : $('.tableList tr[itemscope]');
+  const pageBooks: BookMetadata[] = [];
+
+  $rows.each((_, row) => {
+    const $row = $(row);
+    const $a = $row.find('.bookTitle').first();
+    const title = cleanScrapedText($a.find('span[itemprop="name"]').text()) || cleanScrapedText($a.text());
+    const href = $a.attr('href') || '';
+    const match = href.match(/\/book\/show\/(\d+)/);
+    const id = match ? match[1] : '';
+    if (!id) return;
+
+    const parentTd = $a.closest('td');
+    const $authorA = parentTd.find('.authorName');
+    const author = cleanScrapedText($authorA.text()) || 'Unknown Author';
+    const authorHref = $authorA.attr('href') || '';
+    const authorMatch = authorHref.match(/\/author\/show\/([^?#\s/]+)/);
+    const authorSlug = authorMatch ? authorMatch[1] : undefined;
+    const authorId = authorSlug ? authorSlug.split('.')[0] : undefined;
+
+    // Counted row ordinal (1-based) is parse order; td.number is Goodreads'
+    // displayed score-based competition rank, which can tie or jump.
+    const position = pageBooks.length + 1;
+    const rankText = $row.find('td.number').text().trim();
+    const rankNum = parseInt(rankText.replace(/,/g, ''), 10);
+    const reportedRank = Number.isFinite(rankNum) ? rankNum : undefined;
+    const { votes, score } = parseListBookVoteMetrics($row.text());
+
+    const metaLine = parentTd.find('.greyText.smallText').text();
+    const staticRatings = metaLine.match(/([\d,]+) rating/);
+    let ratings = staticRatings ? staticRatings[1] : '0';
+    let avgRating: string | undefined;
+    const avgRatingMatch = metaLine.match(/(\d\.\d{2}) avg rating/);
+    if (avgRatingMatch) avgRating = avgRatingMatch[1];
+
+    if (ratings === '0') {
+      const minirating = parentTd.find('.minirating').text().trim();
+      const ratingsMatch = minirating.match(/([\d,]+) rating/);
+      if (ratingsMatch) ratings = ratingsMatch[1];
+      if (!avgRating) {
+        const avgMatch = minirating.match(/(\d\.\d{2}) avg rating/);
+        if (avgMatch) avgRating = avgMatch[1];
+      }
+    }
+
+    // Extract year from Listopia metadata.
+    const metaText = metaLine.trim();
+    const yearMatch = metaText.match(/(?:published|publication).*?(\d{4})/i) || metaText.match(/\b(?:18|19|20)\d{2}\b/);
+    const published = yearMatch ? (yearMatch[1] || yearMatch[0]) : 'Unknown';
+    const finalTitle = title || `Unknown Title [ID: ${id}]`;
+
+    pageBooks.push({ id, title: finalTitle, author, authorId, authorSlug, position, reportedRank, votes, score, ratings, avgRating, published, page });
+  });
+
+  return pageBooks;
 }
 
 // Extract the Goodreads work id from a book page HTML. List/shelf/author
@@ -694,27 +778,56 @@ export function parseListMeta($: cheerio.CheerioAPI, now = new Date()): ListMeta
   return meta;
 }
 
+export type ListCompletionReason = 'natural' | 'site-cap' | 'user-cap' | 'empty-page' | 'repeat-page' | 'error';
+
 export interface ScrapeListBooksResult {
   books: BookMetadata[];
+  // Human-readable title from page 1's <title>, for caller logs.
+  listName?: string;
   pagesRead: number;
+  // Legacy flag: kept for list_scrapes compatibility. It is also set on empty
+  // and repeated pages, so list_books reconciliation must use reconcileEligible.
   completed: boolean;
+  completionReason: ListCompletionReason;
+  reconcileEligible: boolean;
   lastStatus?: number;
   error?: unknown;
 }
+
+export interface ScrapeListBooksOptions {
+  // Replaces the default inter-page delay. Backfills pass a conservative,
+  // configurable wait; existing callers keep the historical delay() behavior.
+  waitBetweenPages?: () => Promise<void>;
+}
+
+// Goodreads exposes only the first 100 pages of any list, whatever the declared
+// book count says. A walk that stops here can still reconcile the reachable span.
+const GOODREADS_LIST_PAGE_CAP = 100;
 
 export async function scrapeListBooks(listId: string, maxPages = Infinity, source = 'list_page'): Promise<BookMetadata[]> {
   return (await scrapeListBooksDetailed(listId, maxPages, source)).books;
 }
 
-export async function scrapeListBooksDetailed(listId: string, maxPages = Infinity, source = 'list_page'): Promise<ScrapeListBooksResult> {
+export async function scrapeListBooksDetailed(
+  listId: string,
+  maxPages = Infinity,
+  source = 'list_page',
+  options: ScrapeListBooksOptions = {},
+): Promise<ScrapeListBooksResult> {
   const configData = await loadConfig();
+  // One stable observation timestamp for the whole walk: rows seen in this
+  // pass are never eligible for reconciliation against their own walk start.
+  const walkStartedAt = new Date().toISOString();
   let allBooks: BookMetadata[] = [];
   let page = 1;
   let hasNext = true;
   let lastPageFirstId = '';
   let completed = false;
+  let completionReason: ListCompletionReason = 'error';
+  let reconcileEligible = false;
   let lastStatus: number | undefined;
   let caughtError: unknown;
+  let listName: string | undefined;
 
   while (hasNext) {
     // Accept either a numeric/named list id ("4893", "1.Best_Books_Ever")
@@ -756,6 +869,8 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
       // read — including a partial/capped crawl — so it is not gated on the
       // list_scrapes "completed crawl" ledger.
       if (page === 1) {
+        const pageTitle = parseListTitle(response.data);
+        if (pageTitle !== 'Unknown List') listName = pageTitle;
         try {
           upsertListMeta(listId, parseListMeta($));
         } catch (error) {
@@ -773,59 +888,25 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
         }
       }
 
-      const pageBooks: BookMetadata[] = [];
+      const pageBooks = parseListBookPage(response.data, page);
 
-      // Scope to .tableList to avoid "related books" at the bottom of the page
-      $('.tableList .bookTitle').each((_, element) => {
-        const $a = $(element);
-        const title = cleanScrapedText($a.find('span[itemprop="name"]').text()) || cleanScrapedText($a.text());
-        const href = $a.attr('href') || '';
-        const match = href.match(/\/book\/show\/(\d+)/);
-        const id = match ? match[1] : '';
-
-        if (id) {
-          const parentTd = $a.closest('td');
-          const $authorA = parentTd.find('.authorName');
-          const author = cleanScrapedText($authorA.text()) || 'Unknown Author';
-          const authorHref = $authorA.attr('href') || '';
-          const authorMatch = authorHref.match(/\/author\/show\/([^?#\s/]+)/);
-          const authorSlug = authorMatch ? authorMatch[1] : undefined;
-          const authorId = authorSlug ? authorSlug.split('.')[0] : undefined;
-          
-          const positionText = $a.closest('tr').find('td.number').text().trim();
-          const position = parseInt(positionText, 10) || 0;
-          
-          const staticRatings = parentTd.find('.greyText.smallText').text().match(/([\d,]+) rating/);
-          let ratings = staticRatings ? staticRatings[1] : '0';
-          
-          let avgRating: string | undefined;
-          const avgRatingMatch = parentTd.find('.greyText.smallText').text().match(/(\d\.\d{2}) avg rating/);
-          if (avgRatingMatch) avgRating = avgRatingMatch[1];
-          
-          if (ratings === '0') {
-            const minirating = parentTd.find('.minirating').text().trim();
-            const ratingsMatch = minirating.match(/([\d,]+) rating/);
-            if (ratingsMatch) ratings = ratingsMatch[1];
-
-            if (!avgRating) {
-              const avgMatch = minirating.match(/(\d\.\d{2}) avg rating/);
-              if (avgMatch) avgRating = avgMatch[1];
-            }
-          }
-
-          // Extract year from Listopia metadata
-          const metaText = parentTd.find('.greyText.smallText').text().trim();
-          const yearMatch = metaText.match(/(?:published|publication).*?(\d{4})/i) || metaText.match(/\b(?:18|19|20)\d{2}\b/);
-          const published = yearMatch ? (yearMatch[1] || yearMatch[0]) : 'Unknown';
-
-          const finalTitle = title || `Unknown Title [ID: ${id}]`;
-
-          pageBooks.push({ id, title: finalTitle, author, authorId, authorSlug, position, ratings, avgRating, published, page });
-        }
-      });
+      // Record membership for EVERY parsed row before dedupe/skip/author-sync.
+      // Skipped-but-present books must never later look absent during
+      // reconciliation. Page-local positions are globalized here.
+      upsertListBooks(pageBooks.map((book) => ({
+        listId,
+        bookId: book.id,
+        seenAt: walkStartedAt,
+        votes: book.votes,
+        score: book.score,
+        position: globalListPosition(page, book.position),
+        reportedRank: book.reportedRank,
+      })));
 
       if (pageBooks.length === 0) {
         completed = true;
+        completionReason = 'empty-page';
+        reconcileEligible = false;
         hasNext = false;
         break;
       }
@@ -834,6 +915,8 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
       if (page > 1 && firstIdOnThisPage === lastPageFirstId) {
         console.log(chalk.red.bold(`   ⚠️ Warning: Goodreads is returning Page 1 content for Page ${page}.`));
         completed = true;
+        completionReason = 'repeat-page';
+        reconcileEligible = false;
         hasNext = false;
         break;
       }
@@ -841,16 +924,31 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
 
       allBooks = allBooks.concat(pageBooks);
 
-      const nextBtn = $('.next_page');
-      if (nextBtn.length > 0 && !nextBtn.hasClass('disabled')) {
-        if (maxPages !== Infinity && page >= maxPages) {
+      // Use the same real-anchor rule as the browser walker. A decorative
+      // .next_page span/label on a one-page list must not trigger a phantom
+      // page 2 that later looks like an untrustworthy empty page.
+      const pagination = parseListPagination(response.data);
+      if (pagination.hasNextPage) {
+        if (page >= GOODREADS_LIST_PAGE_CAP) {
+          // Goodreads hides deeper pages regardless of the declared book count.
+          // This is the reachable-span end, not a user budget.
           hasNext = false;
+          completionReason = 'site-cap';
+          reconcileEligible = true;
+        } else if (maxPages !== Infinity && page >= maxPages) {
+          hasNext = false;
+          completionReason = 'user-cap';
+          reconcileEligible = false;
         } else {
           page++;
-          await delay();
+          await (options.waitBetweenPages ?? delay)();
         }
       } else {
         completed = true;
+        // A list ending exactly at page 100 is capped too, so callers can stamp
+        // reachable_capped even when there is no disabled next link to inspect.
+        completionReason = page >= GOODREADS_LIST_PAGE_CAP ? 'site-cap' : 'natural';
+        reconcileEligible = true;
         hasNext = false;
       }
     } catch (error) {
@@ -877,6 +975,17 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
 
   console.log(chalk.gray(`   ✅ List ${listId}: ${uniqueBooks.length} unique books across ${page} page${page === 1 ? '' : 's'}.`));
 
+  // Reconcile only on a natural end or Goodreads' 100-page cap. Empty/repeated
+  // pages, user budgets, and errors are ambiguous and leave gone_at untouched;
+  // reconcileEligible is the single source of truth.
+  if (reconcileEligible) {
+    reconcileListBooks(listId, { now: walkStartedAt, walkStartedAt });
+    markListBooksReconciled(listId, {
+      at: walkStartedAt,
+      reachableCapped: completionReason === 'site-cap',
+    });
+  }
+
   // Automatically sync authors to cache
   try {
     // Empty run-scoped memo — see the same note in scrapeShelfBooks: a miss is
@@ -886,7 +995,16 @@ export async function scrapeListBooksDetailed(listId: string, maxPages = Infinit
     // Ignore cache sync errors in scraper
   }
 
-  return { books: uniqueBooks, pagesRead: page, completed, lastStatus, error: caughtError };
+  return {
+    books: uniqueBooks,
+    listName,
+    pagesRead: page,
+    completed,
+    completionReason,
+    reconcileEligible,
+    lastStatus,
+    error: caughtError,
+  };
 }
 
 export interface TagListEntry {

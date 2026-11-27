@@ -52,6 +52,10 @@ describe('exportBooksAndAuthors', () => {
         VALUES ('science-fiction', 10, 25, 'histogram-ratio', '2026-09-01T00:00:00Z')`).run();
       db.prepare(`INSERT INTO lists (list_id, title, last_count, seen_book_ids, ingested, discovery_page, url)
         VALUES ('best-of-fantasy', 'Best Fantasy', 500, '["1","2"]', 1, 3, 'https://www.goodreads.com/list/show/1')`).run();
+      db.prepare(`INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+        VALUES ('gap-list', '2026-11-14', '2026-11-21', '2026-11-21T12:00:00+02:00')`).run();
+      db.prepare(`INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank)
+        VALUES ('lb-list', '170448', '2026-11-24T08:00:00Z', '2026-11-25T10:00:00Z', NULL, 32, 3070, 1, 1)`).run();
       db.prepare(`INSERT INTO popular_by_date_book (page_key, book_id, rank, title, work_id, stats_ratings, stats_reviews, stats_avg, scraped_at)
         VALUES ('2026-08', '170448', 3, 'Animal Farm', 'w1', 100, 10, 4.1, '2026-09-01T00:00:00Z')`).run();
       db.prepare(`INSERT INTO tag_tail_scrapes (tag_name, last_scraped, last_page_seen, books_added, authors_added)
@@ -73,6 +77,8 @@ describe('exportBooksAndAuthors', () => {
       expect(byTable.get('book_page')!.count).toBe(1);
       expect(byTable.get('tag_stats')!.count).toBe(1);
       expect(byTable.get('lists')!.count).toBe(1);
+      expect(byTable.get('list_sitemap_lists')!.count).toBe(1);
+      expect(byTable.get('list_books')!.count).toBe(1);
       expect(byTable.get('popular_by_date_book')!.count).toBe(1);
       expect(byTable.get('tag_tail_scrapes')!.count).toBe(1);
       expect(byTable.get('tag_tail_monitor_state')!.count).toBe(1);
@@ -102,6 +108,12 @@ describe('exportBooksAndAuthors', () => {
       const listsCsv = parseGz(byTable.get('lists')!.path);
       expect(listsCsv.split('\n')[0]).toBe('list_id,title,last_count,seen_book_ids,ingested,discovery_page,url');
       expect(listsCsv).toContain('best-of-fantasy,Best Fantasy');
+      const sitemapCsv = parseGz(byTable.get('list_sitemap_lists')!.path);
+      expect(sitemapCsv.split('\n')[0]).toBe('list_id,first_sitemap_date,last_sitemap_date,last_sitemap_lastmod');
+      expect(sitemapCsv).toContain('gap-list,2026-11-14,2026-11-21,2026-11-21T12:00:00+02:00');
+      const listBooksCsv = parseGz(byTable.get('list_books')!.path);
+      expect(listBooksCsv.split('\n')[0]).toBe('list_id,book_id,first_seen,last_seen,gone_at,votes,score,position,reported_rank');
+      expect(listBooksCsv).toContain('lb-list,170448,2026-11-24T08:00:00Z,2026-11-25T10:00:00Z,,32,3070,1,1');
       const popCsv = parseGz(byTable.get('popular_by_date_book')!.path);
       expect(popCsv.split('\n')[0]).toBe('page_key,book_id,rank,title,work_id,stats_ratings,stats_reviews,stats_avg,scraped_at');
       expect(popCsv).toContain('2026-08,170448');
@@ -227,10 +239,12 @@ describe('export → import round-trip preserves new tables and columns', () => 
         VALUES ('fiction', 7, 12, 'ratio', '2026-09-01T00:00:00Z')`).run();
       db.prepare(`INSERT INTO lists (list_id, title, last_count, seen_book_ids, ingested, discovery_page, url)
         VALUES ('l1', 'List One', 10, '["3","4"]', 0, 1, 'https://example.com/1')`).run();
+      db.prepare(`INSERT INTO list_meta (list_id, num_books, num_voters, num_likes, num_changed, last_changed, first_seen, last_seen)
+        VALUES ('l1', 10, 5, 2, 2, '2026-09-02T00:00:00Z', '2026-09-01T00:00:00Z', '2026-09-03T00:00:00Z')`).run();
 
       const res = await exportBooksAndAuthors(db, { basename: 'rt', outDir: dir });
 
-      db.exec('DELETE FROM books; DELETE FROM authors; DELETE FROM tag_books; DELETE FROM genres; DELETE FROM genre_tag_xref; DELETE FROM book_page; DELETE FROM tag_stats; DELETE FROM lists;');
+      db.exec('DELETE FROM books; DELETE FROM authors; DELETE FROM tag_books; DELETE FROM genres; DELETE FROM genre_tag_xref; DELETE FROM book_page; DELETE FROM tag_stats; DELETE FROM lists; DELETE FROM list_meta;');
 
       const byTable = new Map(res.files.map(f => [f.table, f.path]));
       const counts = await importData(db, {
@@ -242,6 +256,7 @@ describe('export → import round-trip preserves new tables and columns', () => 
         bookPageFile: byTable.get('book_page')!,
         tagStatsFile: byTable.get('tag_stats')!,
         listsFile: byTable.get('lists')!,
+        listMetaFile: byTable.get('list_meta')!,
       });
 
       // The shared test DB already holds rows from earlier tests, so the exports
@@ -271,6 +286,9 @@ describe('export → import round-trip preserves new tables and columns', () => 
       const list = db.prepare('SELECT * FROM lists WHERE list_id=?').get('l1') as any;
       expect(JSON.parse(list.seen_book_ids)).toEqual(['3', '4']);
       expect(list.ingested).toBe(0);
+      const listMeta = db.prepare('SELECT * FROM list_meta WHERE list_id=?').get('l1') as any;
+      expect(listMeta.num_changed).toBe(2);
+      expect(listMeta.last_changed).toBe('2026-09-02T00:00:00Z');
     } finally {
       fs.removeSync(dir);
     }
@@ -460,6 +478,67 @@ describe('CSV round-trip with embedded newlines and the new tables', () => {
     }
   });
 
+  it('round-trips list_sitemap_lists and never moves the ledger backwards on replay', async () => {
+    const db = getDb();
+    const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'grdxsl-'));
+    try {
+      db.exec('DELETE FROM list_sitemap_lists;');
+      db.prepare(`INSERT INTO list_sitemap_lists (list_id, first_sitemap_date, last_sitemap_date, last_sitemap_lastmod)
+        VALUES ('sl-roundtrip', '2026-11-14', '2026-11-21', '2026-11-21T12:00:00+02:00')`).run();
+
+      const res = await exportBooksAndAuthors(db, { basename: 'sl', outDir: dir });
+      db.exec('DELETE FROM list_sitemap_lists;');
+      const byTable = new Map(res.files.map(f => [f.table, f.path]));
+      const counts = await importData(db, { listSitemapListsFile: byTable.get('list_sitemap_lists')! });
+      expect(counts.listSitemapListsInserted).toBeGreaterThanOrEqual(1);
+
+      const row = db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('sl-roundtrip') as any;
+      expect(row.first_sitemap_date).toBe('2026-11-14');
+      expect(row.last_sitemap_date).toBe('2026-11-21');
+      expect(row.last_sitemap_lastmod).toBe('2026-11-21T12:00:00+02:00');
+
+      const older = path.join(dir, 'older.csv.gz');
+      writeGz(older, 'list_id,first_sitemap_date,last_sitemap_date,last_sitemap_lastmod\nsl-roundtrip,2026-11-15,2026-11-20,2026-11-20T00:00:00Z\n');
+      const replay = await importData(db, { listSitemapListsFile: older });
+      expect(replay.listSitemapListsUpdated).toBe(1);
+      const after = db.prepare('SELECT * FROM list_sitemap_lists WHERE list_id=?').get('sl-roundtrip') as any;
+      expect(after).toEqual(row);
+    } finally {
+      fs.removeSync(dir);
+    }
+  });
+
+  it('round-trips list_books and keeps newer sightings on replay', async () => {
+    const db = getDb();
+    const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || '/tmp', 'grdxlb-'));
+    try {
+      db.exec("DELETE FROM list_books WHERE list_id = 'lb-roundtrip';");
+      db.prepare(`INSERT INTO list_books (list_id, book_id, first_seen, last_seen, gone_at, votes, score, position, reported_rank)
+        VALUES ('lb-roundtrip', '42', '2026-11-24T08:00:00Z', '2026-11-25T10:00:00Z', NULL, 32, 3070, 1, 1)`).run();
+
+      const res = await exportBooksAndAuthors(db, { basename: 'lb', outDir: dir });
+      db.exec("DELETE FROM list_books WHERE list_id = 'lb-roundtrip';");
+      const byTable = new Map(res.files.map(f => [f.table, f.path]));
+      const counts = await importData(db, { listBooksFile: byTable.get('list_books')! });
+      expect(counts.listBooksInserted).toBeGreaterThanOrEqual(1);
+
+      const row = db.prepare("SELECT * FROM list_books WHERE list_id = 'lb-roundtrip' AND book_id = '42'").get() as any;
+      expect(row).toEqual({
+        list_id: 'lb-roundtrip', book_id: '42',
+        first_seen: '2026-11-24T08:00:00Z', last_seen: '2026-11-25T10:00:00Z', gone_at: null,
+        votes: 32, score: 3070, position: 1, reported_rank: 1,
+      });
+
+      const older = path.join(dir, 'older-list-books.csv.gz');
+      writeGz(older, 'list_id,book_id,first_seen,last_seen,gone_at,votes,score,position,reported_rank\nlb-roundtrip,42,2026-11-24T08:00:00Z,2026-11-24T09:00:00Z,2026-11-24T10:00:00Z,1,10,2,2\n');
+      const replay = await importData(db, { listBooksFile: older });
+      expect(replay.listBooksUpdated).toBe(1);
+      expect(db.prepare("SELECT * FROM list_books WHERE list_id = 'lb-roundtrip' AND book_id = '42'").get()).toEqual(row);
+    } finally {
+      fs.removeSync(dir);
+    }
+  });
+
   it('accounts for every schema table in EXPORT_TABLES or EXCLUDED_TABLES', () => {
     const db = getDb();
     const schemaTables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map(r => r.name);
@@ -470,5 +549,15 @@ describe('CSV round-trip with embedded newlines and the new tables', () => {
     // excluded (never exported), not exported (a receiver can't import it).
     expect(EXPORT_TABLES).not.toContain('list_tag_walks');
     expect(EXCLUDED_TABLES).toContain('list_tag_walks');
+
+    // The report-facing sitemap membership ledger is shared; snapshot/check
+    // bookkeeping stays operational. Neither legacy work/list tag tables move.
+    expect(EXPORT_TABLES).toContain('list_sitemap_lists');
+    expect(EXCLUDED_TABLES).not.toContain('list_sitemap_lists');
+    for (const t of ['list_sitemap_snapshots', 'list_checks', 'list_check_events']) {
+      expect(EXCLUDED_TABLES).toContain(t);
+      expect(EXPORT_TABLES).not.toContain(t);
+    }
+    expect(EXCLUDED_TABLES).toContain('work_tag_books');
   });
 });
