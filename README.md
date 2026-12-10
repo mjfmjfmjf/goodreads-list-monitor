@@ -2,6 +2,8 @@
 
 A production-grade CLI tool to monitor, audit, and discover books on Goodreads Listopia lists and shelves.
 
+**Live site:** [Goodreads Zeitgeist — Site-Wide Goodreads Statistics](https://philmcrew.com/goodreads_zeitgeist/)
+
 ## Core Features
 - **Smart Monitoring**: Detect additions and removals across hundreds of lists in seconds.
 - **Rich Metadata**: Automatically tracks book positions, rating counts, average ratings, and publication years.
@@ -351,8 +353,14 @@ external assets) and optionally push it to a HostPapa site directory.
 
 Pages cover overall/field coverage, the ratings histogram, authors, book/work
 IDs, works, book detail (publishers, languages, formats, page counts), titles,
-highest-rated-by-year, and lists. Each page is written atomically as soon as it
-is ready, so a regeneration never takes the published site down.
+highest-rated-by-year, and lists. The Creator-only `life-in-books.html`, `year-in-books-2026.html`, and
+`unreviewed-most-lists-1000-plus-ratings.html` pages are linked only from
+`creator.html`; the current year report combines the downloaded library export
+with a live review-list catch-up, and the unreviewed-books page removes books
+with review text in that export from the published top-1000 Most Lists report,
+matching reviewed editions by id or normalized title/author.
+Each page is written atomically as soon as it is ready, so a regeneration never
+takes the published site down.
 
 `./publishAndUpload.sh` regenerates into `~/Downloads/goodreadsZeitgeist`, then
 uploads with `uploadHostpapa.sh` using `~/.hostpapa-ftp.env`. The uploader does

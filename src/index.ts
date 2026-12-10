@@ -30,6 +30,7 @@ import { runBookPageGaps } from './bookPageGaps.ts';
 import { runGenreList } from './genreList.ts';
 import { runGenreStats } from './genreStats.ts';
 import { runRescrapeTopWorks } from './rescrapeTopWorks.ts';
+import { runRescrapeTopAuthors } from './rescrapeTopAuthors.ts';
 import { runMonitorYearlyHighlyRatedLists } from './monitorYearlyHighlyRatedLists.ts';
 import { runMonitorTopRatedList } from './monitorTopRatedList.ts';
 import { runMonitorTopStandalones } from './monitorTopStandalones.ts';
@@ -54,6 +55,8 @@ import { runAuthorTopBooks } from './authorTopBooks.ts';
 import { runAuthorTopStats } from './authorTopStats.ts';
 import { runAuthorTopBookHistogram } from './authorTopBookHistogram.ts';
 import { runAuthorNewestYearHistogram } from './authorNewestYearHistogram.ts';
+import { runAuthorIdRangeYearStats } from './authorIdRangeYearStats.ts';
+import { runAuthorIdYearBoundaries } from './authorIdYearBoundaries.ts';
 import { runAuthorGapHistogram } from './authorGapHistogram.ts';
 import { runAuthorOrphans } from './authorOrphans.ts';
 import { runAuthorRoles } from './authorRoles.ts';
@@ -76,6 +79,7 @@ import { runListTagWalker } from './listTagWalker.ts';
 import { runListPopularWalker } from './listPopularWalker.ts';
 import { runListTagBackfill } from './listTagBackfill.ts';
 import { runListMetaBackfill } from './listMetaBackfill.ts';
+import { runVoteLists } from './voteLists.ts';
 import { runListBookBackfill, type ListBookBackfillOrder } from './listBookBackfill.ts';
 import { runListTagStats } from './listTagStats.ts';
 import { runListTags } from './listTags.ts';
@@ -183,7 +187,7 @@ program
 
 program
   .command('ratings-coverage-histogram')
-  .description('Ratings histogram split by coverage subset: ALL cached books vs books with a work id vs distinct works vs books present in the book_page field-coverage cache, plus distinct works that also have field coverage (WORK+F, % of the WORKS subset), with within-bracket coverage %')
+  .description('Ratings histogram split by coverage subset: ALL cached books vs books with a work id vs distinct works vs books present in the book_page field-coverage cache, plus distinct works that also have field coverage (WORK+F, % of the WORKS subset) and work-id books with field coverage (%WORKID+F, % of the WORK-ID subset), with within-bracket coverage %')
   .action(async () => {
     try {
       await runRatingsCoverageHistogram();
@@ -686,6 +690,68 @@ Examples:
   });
 
 program
+  .command('author-id-year-boundaries')
+  .description('Discover first reliable author_id boundaries for each year / year-month (proxy = earliest book publication date; reliable = >=90% of next N readable author IDs above share same period)')
+  .option('--min-year <n>', 'Ignore publication years before this (default 2007)', '2007')
+  .option('--window <n>', 'Nearby readable-author window size above candidate (default 200)', '200')
+  .option('--threshold <n>', 'Required share in window, 0-1 (default 0.9)', '0.9')
+  .addHelpText('after', `
+Examples:
+  $ npm run author-id-year-boundaries
+  $ npm run author-id-year-boundaries -- --window 500 --threshold 0.95
+  $ npm run author-id-year-boundaries -- --min-year 2005`)
+  .action(async (options) => {
+    try {
+      const minYear = parseInt(options.minYear, 10);
+      const window = parseInt(options.window, 10);
+      const threshold = parseFloat(options.threshold);
+      if (isNaN(minYear) || minYear < 0) {
+        console.error(chalk.red.bold('Error: --min-year must be a non-negative number.'));
+        process.exit(1);
+      }
+      if (isNaN(window) || window <= 0) {
+        console.error(chalk.red.bold('Error: --window must be a positive number.'));
+        process.exit(1);
+      }
+      if (isNaN(threshold) || threshold <= 0 || threshold > 1) {
+        console.error(chalk.red.bold('Error: --threshold must be a number between 0 and 1.'));
+        process.exit(1);
+      }
+      await runAuthorIdYearBoundaries({ minYear, window, threshold });
+    } catch (error) {
+      console.error(chalk.red.bold('Failed to run author id year boundaries:'), (error as any).message);
+    }
+  });
+
+program
+  .command('author-id-range-year-stats')
+  .description('For each 500,000 author_id range, show median and mode of earliest cached publication year per author (ignores publication years < 2007)')
+  .option('--range-size <n>', 'Author ID range size (default 500000)', '500000')
+  .option('--min-year <n>', 'Ignore publication years before this (default 2007)', '2007')
+  .addHelpText('after', `
+Examples:
+  $ npm run author-id-range-year-stats
+  $ npm run author-id-range-year-stats -- --range-size 100000
+  $ npm run author-id-range-year-stats -- --min-year 2010`)
+  .action(async (options) => {
+    try {
+      const rangeSize = parseInt(options.rangeSize, 10);
+      const minYear = parseInt(options.minYear, 10);
+      if (isNaN(rangeSize) || rangeSize <= 0) {
+        console.error(chalk.red.bold('Error: --range-size must be a positive number.'));
+        process.exit(1);
+      }
+      if (isNaN(minYear) || minYear < 0) {
+        console.error(chalk.red.bold('Error: --min-year must be a non-negative number.'));
+        process.exit(1);
+      }
+      await runAuthorIdRangeYearStats({ rangeSize, minYear });
+    } catch (error) {
+      console.error(chalk.red.bold('Failed to run author id range year stats:'), (error as any).message);
+    }
+  });
+
+program
   .command('author-gap-histogram')
   .description('For each author whose newest cached book is within the last 40 years, bin the largest gap in years between their consecutive publication years (gap 0 = all books in one year), with counts and percents')
   .addHelpText('after', `
@@ -824,7 +890,7 @@ Examples:
 
 program
   .command('author-rescan')
-  .description('Re-scrape the author page for each author matching the reader criteria (--limit/--sortBy/--minRatings/--maxRatings) to refresh their stats in the author cache. Use --rescanMissing to target only authors with no stats yet. Use --multiPage to target authors with null or ≥2 catalog pages and crawl all pages. Use --minYear to find authors with recent books (first page only, sorted by original_publication_year).')
+  .description('Re-scrape the author page for each author matching the reader criteria (--limit/--sortBy/--minRatings/--maxRatings/--maxBooks) to refresh their stats in the author cache. Use --rescanMissing to target only authors with no stats yet. Use --multiPage to target authors with null or ≥2 catalog pages and crawl all pages. Use --maxBooks to cap the qualifying books in cache. Use --minYear to find authors with recent books (first page only, sorted by original_publication_year).')
   .addHelpText('after', `
 Examples:
   $ npm run author-rescan -- --limit 50
@@ -832,6 +898,7 @@ Examples:
   $ npm run author-rescan -- --rescanMissing --limit 500
   $ npm run author-rescan -- --multiPage --minRatings 300000 --sortBy numRatings --limit 2000 --minAge 3
   $ npm run author-rescan -- --multiPage --onlyUntouched --minRatings 1000 --sortBy numRatings --limit 5000 --minAge 0
+  $ ./authorRescan.sh --multiPage --sortBy topRatings --minRatings 0 --maxBooks 29 --limit 50000
   $ npm run author-rescan -- --sort original_publication_year --limit 50
   $ npm run author-rescan -- --minYear 2025 --limit 500
   $ ./authorRescan.sh --rescanMissing --minAge 30 --limit 500`)
@@ -839,6 +906,7 @@ Examples:
   .option('--sortBy <field>', 'Sort field: numRatings, averageRating, numReviews, numShelves, ratingsRate (per-day growth in rating count, computed when a stats scrape sees ratings increase — first scrape of an author only sets a baseline; best combined with --multiPage to re-scrape the fastest-growing authors most often), topRatings (max ratings of the author\'s top book, from the books table — best for --multiPage --onlyUntouched since never-scraped authors have no author-page stats yet; default numRatings), or newestYear (max publish year of the author\'s qualifying books — combine with --minBookYear to rank untouched authors with recent books first). With topRatings/newestYear, --minRatings/--maxRatings filter on that top-book rating too.', 'numRatings')
   .option('--minRatings <number>', 'Only consider authors with at least this many ratings')
   .option('--maxRatings <number>', 'Only consider authors with at most this many ratings')
+  .option('--maxBooks <number>', 'Keep only authors with at most this many qualifying books in the cache. The count follows --minRatings/--minBookYear, so use --minRatings 0 for a raw book count. Works with --multiPage, --rescanMissing, and --rescanMissingField.')
   .option('--minAge <days>', 'Skip authors whose stats were last updated within this many days (default 0 = scrape everything)')
   .option('--rescanMissing', 'Target only authors with no stats yet')
   .option('--rescanMissingField <field>', 'Target only authors that were author-page-scraped (avg set) but are missing a count field: ratings, reviews, or shelves. Skips never-scraped authors (use --rescanMissing for those). Use after parser fixes (e.g. a missed singular "1 rating") or when a field intermittently failed to parse. Default sort is --sortBy topRatings so popular-but-missed authors come first; --minRatings/--maxRatings then filter on the top-book rating.')
@@ -1021,6 +1089,7 @@ Examples:
   $ npm run browser-book-scrape -- --limit 100 --minRatings 100000 --sort ratingsDesc
   $ npm run browser-book-scrape -- --candidate coverage-gap --limit 1000
   $ npm run browser-book-scrape -- --candidate coverage-gap --limit 300000   (most ratings first)
+  $ npm run browser-book-scrape -- --candidate missing-work-id --limit 300000 --minRatings 100000 --sort random
   $ npm run browser-book-scrape -- --skip-has genres,work-id --sort random --limit 5
   $ npm run browser-book-scrape -- --engine axios --limit 20   (SSR path when axios isn't throttled)
   $ npm run browser-book-scrape -- --dryRun --limit 10
@@ -1031,7 +1100,7 @@ Resume: books already scraped (browser_scrape.status=ok) are skipped unless --fo
 Throttling: 202/403 → 60s cooldown + 1 retry; abort after 2 consecutive throttles (--maxConsecutiveThrottles).`)
   .option('--limit <number>', 'Number of books to scrape (default 10)', '10')
   .option('--minRatings <number>', 'Only target books with at least this many ratings')
-  .option('--candidate <source>', 'Candidate source: default (skip-has criteria) or coverage-gap (work reps with no book_page row, most ratings first)', 'default')
+  .option('--candidate <source>', 'Candidate source: default (skip-has criteria), coverage-gap (work reps with no book_page row, most ratings first), or missing-work-id (books with no work_id and no book_page row)', 'default')
   .option('--all-works', 'With --candidate coverage-gap, include all editions with work_id missing book_page (not just is_work_rep)')
   .option('--skip-has <criteria>', 'Only target books MISSING all of these: genres|work-id|tags (default genres)', 'genres')
   .option('--sort <order>', 'Backlog order: ratingsDesc (default), ratingsAsc, random', 'ratingsDesc')
@@ -1050,7 +1119,7 @@ Throttling: 202/403 → 60s cooldown + 1 retry; abort after 2 consecutive thrott
         skipHas,
         sort: options.sort,
         engine: options.engine,
-        candidateSource: candidateSource === 'coverage-gap' ? 'coverage-gap' : 'default',
+        candidateSource: candidateSource === 'coverage-gap' || candidateSource === 'missing-work-id' ? candidateSource : 'default',
         dryRun: !!options.dryRun,
         force: !!options.force,
         cooldownMs: options.cooldownMs !== undefined ? parseInt(options.cooldownMs, 10) : undefined,
@@ -1090,6 +1159,41 @@ consecutive throttles (GOODREADS_STRICT_THROTTLE=1 aborts immediately).`)
       });
     } catch (error) {
       console.error(chalk.red.bold('Failed to run rescrape-top-works:'), (error as any).message);
+    }
+  });
+
+program
+  .command('rescrape-top-authors')
+  .description('Author-page refrescaper for the union of the top N authors by ratings, reviews, shelves, catalog pages, and average rating (default N=2000 per metric). An author qualifies if they rank in the top N for ANY metric. The average-rating list only considers authors with at least --minAvgRatings ratings. By default it refreshes page 1 (the author\'s most popular books) plus stats; pass --multiPage to crawl the full back catalog. Authors are scraped least-recently-scraped first, skipping any scraped within --minAge days (default 7; use --minAge 0 to rescrape every eligible author). Reuses the author-rescan crawler (cheerio author page, per-author pacing, strike ledger, author-cache writes).')
+  .addHelpText('after', `
+Examples:
+  $ npm run rescrape-top-authors -- --dryRun               (show union counts, no network)
+  $ npm run rescrape-top-authors --                        (page 1 + stats, N=2000/metric)
+  $ npm run rescrape-top-authors -- -n 500 --minAvgRatings 1000
+  $ npm run rescrape-top-authors -- --multiPage            (full back catalog)
+  $ npm run rescrape-top-authors -- --minAge 0             (ignore the 7-day recency skip)
+  $ bash rescrapeTopAuthors.sh --dryRun        (wrapper is mode 644; use bash)
+Pacing: the same polite author-page cadence as author-rescan (anonymous by
+default; --withCookie opts into cookie-authenticated pacing). Do not run
+alongside other author-page crawlers.`)
+  .option('-n, --limit <number>', 'Top N authors per metric (default 2000)', '2000')
+  .option('--minAvgRatings <number>', 'Minimum ratings for an author to qualify for the average-rating top list (default 100)', '100')
+  .option('--minAge <days>', 'Skip authors whose page was scraped within this many days (default 7; use 0 to rescrape everything)', '7')
+  .option('--multiPage', 'Crawl the full author back catalog (all catalog pages) instead of page 1 only')
+  .option('--dryRun', 'Show per-metric counts and the union without fetching or writing')
+  .option('--withCookie', 'Send the login cookie on author-page requests (anonymous by default)')
+  .action(async (options) => {
+    try {
+      await runRescrapeTopAuthors({
+        limit: options.limit,
+        minAvgRatings: options.minAvgRatings,
+        minAge: options.minAge,
+        multiPage: !!options.multiPage,
+        dryRun: !!options.dryRun,
+        withCookie: !!options.withCookie,
+      });
+    } catch (error) {
+      console.error(chalk.red.bold('Failed to run rescrape-top-authors:'), (error as any).message);
     }
   });
 
@@ -1326,6 +1430,39 @@ progress saved; do not run alongside other heavy crawlers.`)
     }
   });
 
+
+program
+  .command('vote-lists')
+  .description('Dry-run planner for Goodreads list voting (highest-rated-by-year 4.5 lists). Reads list pages normally (metadata/books refreshed), computes target + vote plan. No vote mutations are performed yet.')
+  .option('--year <year>', 'Target year (uses configured highest-rated-by-year list mapping)')
+  .option('--list <idOrUrl>', 'Goodreads list id or URL')
+  .option('--all', 'Run for all configured 2010-2026 highest-rated-by-year lists')
+  .option('--minAvg <n>', 'Minimum average rating (default 4.5)')
+  .option('--minRatings <n>', 'Minimum ratings count (default 1000)')
+  .option('--dryRun', 'Dry run (default behavior; no mutations)')
+  .option('--apply', 'Apply vote mutations (dangerous; default is dry-run). Requires logged-in Playwright profile.')
+  .addHelpText('after', `
+Examples:
+  $ npm run vote-lists -- --year 2026 --dryRun
+  $ npm run vote-lists -- --list 419830 --dryRun
+  $ ./voteLists.sh --year 2026 --dryRun
+`)
+  .action(async (options) => {
+    try {
+      await runVoteLists({
+        year: options.year,
+        list: options.list,
+        all: !!options.all,
+        minAvg: options.minAvg,
+        minRatings: options.minRatings,
+        dryRun: options.apply ? false : options.dryRun !== false,
+        apply: !!options.apply,
+      });
+    } catch (error) {
+      console.error(chalk.red(`Error: ${error}`));
+      process.exit(1);
+    }
+  });
 program
   .command('list-tag-stats')
   .description('Rank list_tags by how many lists carry each tag — the most-used tags on the lists this DB knows about. Read-only local query; no network.')
@@ -1637,6 +1774,7 @@ Examples:
   .option('--requireReviews', 'Only count books that also have review text (default: any book with a Date Read in the year)')
   .option('--live', 'Current year only: walk the live review-list page (shelf=read) until it catches up to your last CSV export, and add any books read since then. Needs the stored login cookie + user id.')
   .option('--userId <id>', 'Build the year from someone else\'s review-list page (read_at=YYYY) instead of a CSV export. Uses the stored login cookie (Goodreads redirects anonymous review-list requests to a Sign-in page). Publisher data is unavailable from the review-list page.')
+  .option('--maxPages <number>', 'Max review-list pages to fetch when using --userId (100 books/page; default 20)')
   .option('--vote', 'In the Tags section, also show a "best-position vote" genre view: each book votes once, for the canonical genre whose tag holds the book at the lowest position on its shelf — instead of the union count. Requires tag_books rows with shelf positions (a tag walk).')
   .option('--voteBooks <genre>', 'With --vote: also list the books that voted for a specific genre (e.g. picture-books), each with its full ranked genre list. Accepts a tag name or canonical genre name. Implies --vote.')
   .action(async (year, options) => {
@@ -1655,6 +1793,7 @@ Examples:
   $ npm run life-in-books
   $ npm run life-in-books --export ~/Downloads/goodreads_library_export.csv  # refresh cache first
   $ npm run life-in-books --requireReviews  # only books with review text
+  $ npm run life-in-books --userId 5464134  # someone else's profile: build from their public review-list page — no CSV needed
   $ npm run life-in-books --vote  # genre section: each book votes once for the genre whose tag holds it at the best shelf position
   $ npm run life-in-books --voteBooks picture-books  # also list the books that voted for that genre (implies --vote)
   $ ./life-in-books.sh
@@ -1663,6 +1802,8 @@ Examples:
   .option('--export <path>', 'Path to a Goodreads library export CSV to import + cache (e.g. ~/Downloads/goodreads_library_export.csv)')
   .option('--import <path>', 'Alias for --export: imports + caches your Goodreads library export CSV')
   .option('--requireReviews', 'Only count books that also have review text (default: any book with a Date Read)')
+  .option('--userId <id>', 'Build from someone else\'s review-list page (shelf=read) instead of a CSV export. Uses the stored login cookie (Goodreads redirects anonymous review-list requests to a Sign-in page). Publisher data is unavailable from the review-list page.')
+  .option('--maxPages <number>', 'Max review-list pages to fetch when using --userId (100 books/page; default 20)')
   .option('--vote', 'In the Tags section, also show a "best-position vote" genre view: each book votes once, for the canonical genre whose tag holds the book at the lowest position on its shelf — instead of the union count. Requires tag_books rows with shelf positions (a tag walk).')
   .option('--voteBooks <genre>', 'With --vote: also list the books that voted for a specific genre (e.g. picture-books), each with its full ranked genre list. Accepts a tag name or canonical genre name. Implies --vote.')
   .action(async (options) => {
@@ -1810,6 +1951,8 @@ program
   .description('Render static HTML reports from the local database (default output: ./publish)')
   .option('--out <dir>', 'Output directory', 'publish')
   .option('--limit <number>', 'Rows per report (default 1000; list reports default 2000)')
+  .option('--only <sections>', 'Comma-separated sections to generate (meta,creator,authors,core-books,publishers,genres,lists,list-books,tags,coverage,added)')
+  .option('--skip <sections>', 'Comma-separated sections to skip')
   .option(
     '--site-base-url <url>',
     'Public site root for canonical tags and sitemap.xml (default https://philmcrew.com/goodreads_zeitgeist; GOODREADS_SITE_BASE_URL also works)',
@@ -1818,7 +1961,14 @@ program
 Examples:
   $ npm run publish-site
   $ npm run publish-site -- --out /tmp/site --limit 100
-  $ npm run publish-site -- --site-base-url https://example.test/goodreads_zeitgeist`)
+  $ npm run publish-site -- --only list-books
+  $ npm run publish-site -- --skip creator,coverage,added
+  $ npm run publish-site -- --site-base-url https://example.test/goodreads_zeitgeist
+
+Selective runs are useful for dev feedback; they leave unselected pages stale and
+write a partial sitemap. Scheduled/full publishes should omit --only/--skip.
+The Creator-only current-year report uses the cached library export plus a live
+review-list catch-up; older years use the cached export alone.`)
   .action(async (options) => {
     try {
       await runPublishSite(options);

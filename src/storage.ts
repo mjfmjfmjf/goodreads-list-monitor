@@ -94,6 +94,10 @@ function legacyFailCountColumnPresent(db: any): boolean {
 // the threshold — 519 never-crawled authors at fail_count >= 5, which is how a
 // `--sortBy topRatings` queue GREW (235,645 -> 235,907) instead of shrinking.
 // Take the max so an author is skipped if EITHER ledger says it is exhausted.
+export function getDatabase(): any {
+  return getDb();
+}
+
 export function loadStrikeMap(): Map<string, number> {
   const db = getDb();
   const merged = new Map<string, number>();

@@ -1,6 +1,6 @@
 import chalk from 'chalk';
 import { getLibrary, readAll } from './library.ts';
-import { getBook } from './storage.ts';
+import { getBook, loadConfig } from './storage.ts';
 import type { BookCache } from './storage.ts';
 import {
   DIVIDER,
@@ -17,7 +17,8 @@ import {
   parseRating,
   readingDays
 } from './yearInBooks.ts';
-import { LibraryEntry } from './libraryExport.ts';
+import { LibraryEntry, LibraryExport } from './libraryExport.ts';
+import { fetchLiveAllReads } from './reviewListSync.ts';
 
 export interface LifeInBooksOptions {
   export?: string;
@@ -25,6 +26,8 @@ export interface LifeInBooksOptions {
   requireReviews?: boolean;
   vote?: boolean;
   voteBooks?: string;
+  userId?: string;
+  maxPages?: string | number;
 }
 
 function renderLifeStats(ctx: SectionContext): string[] {
@@ -101,7 +104,36 @@ const SECTIONS: Section[] = [
 ];
 
 export async function runLifeInBooks(options: LifeInBooksOptions = {}): Promise<void> {
-  const library = await getLibrary(options);
+  let library: LibraryExport;
+  let liveSourceNote = '';
+
+  if (options.userId) {
+    const config = loadConfig();
+    const maxPages = options.maxPages !== undefined ? parseInt(String(options.maxPages), 10) : undefined;
+    const result = await fetchLiveAllReads(options.userId, { cookie: config.cookie, maxPages });
+    if (result.stoppedReason === 'error' || result.entries.length === 0) {
+      console.error(chalk.red.bold(
+        result.error
+          ? `Error: Live review-list fetch failed for user ${options.userId}: ${result.error}`
+          : `No read books found for user ${options.userId} (or the review list requires the login cookie / is private).`
+      ));
+      process.exit(1);
+    }
+    if (result.stoppedReason === 'max-pages') {
+      console.log(chalk.yellow(`   ⚠️  Live review-list walk hit the page cap (${result.pagesFetched} pages). Results may be incomplete; pass --maxPages to fetch more.`));
+    }
+    library = {
+      sourcePath: `live review-list (user ${options.userId}, shelf=read)`,
+      totalEntries: result.entries.length,
+      reviewedEntries: result.entries.filter(e => e.hasReview).length,
+      reviewedById: new Set(result.entries.map(e => e.id)),
+      reviewedByTitleAuthor: new Set(),
+      entries: result.entries
+    };
+    liveSourceNote = chalk.gray(`   Source: live review-list page for user ${chalk.white(options.userId)} (${result.pagesFetched} page${result.pagesFetched === 1 ? '' : 's'} walked) — no CSV export needed. Publisher data is not on the review-list page, so the Publishers section will be empty.`);
+  } else {
+    library = await getLibrary(options);
+  }
 
   const requireReviews = options.requireReviews === true;
   const readEntries = readAll(library, false);
@@ -132,6 +164,7 @@ export async function runLifeInBooks(options: LifeInBooksOptions = {}): Promise<
   console.log(chalk.gray(requireReviews
     ? `   ${readEntries.length.toLocaleString()} books read (${reviewedEntries.length.toLocaleString()} reviewed) — read shelf + review text required, year from Date Read`
     : `   ${readEntries.length.toLocaleString()} books read (${reviewedEntries.length.toLocaleString()} reviewed) — read shelf, year from Date Read`));
+  if (liveSourceNote) console.log(liveSourceNote);
   console.log(chalk.gray(DIVIDER));
 
   await renderSections(SECTIONS, ctx);

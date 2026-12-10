@@ -118,7 +118,12 @@ export interface BookMetadata {
 // positions. Resolve one book per itemscope row and take the first title anchor.
 // Browser walks use the same row model (see parseListBooks in listPageParse.ts).
 export function parseListBookPage(html: string, page: number): BookMetadata[] {
-  const $ = cheerio.load(html);
+  // Convenience wrapper for callers that only have HTML. The list walker uses
+  // parseListBookRows with its already-loaded DOM so each page is parsed once.
+  return parseListBookRows(cheerio.load(html), page);
+}
+
+export function parseListBookRows($: cheerio.CheerioAPI, page: number): BookMetadata[] {
   const $votesRows = $('#all_votes tr[itemscope]');
   const $rows = $votesRows.length > 0 ? $votesRows : $('.tableList tr[itemscope]');
   const pageBooks: BookMetadata[] = [];
@@ -804,6 +809,11 @@ export interface ScrapeListBooksOptions {
 // book count says. A walk that stops here can still reconcile the reachable span.
 const GOODREADS_LIST_PAGE_CAP = 100;
 
+// Log-only breakdown for slow backfill runs. Timings are accumulated per list
+// and printed on the existing summary line; they do not affect pacing/retries.
+const fmtTiming = (ms: number): string =>
+  ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+
 export async function scrapeListBooks(listId: string, maxPages = Infinity, source = 'list_page'): Promise<BookMetadata[]> {
   return (await scrapeListBooksDetailed(listId, maxPages, source)).books;
 }
@@ -828,6 +838,24 @@ export async function scrapeListBooksDetailed(
   let lastStatus: number | undefined;
   let caughtError: unknown;
   let listName: string | undefined;
+  const timings = { fetch: 0, parse: 0, persist: 0, wait: 0 };
+
+  // Observation only: fetchWithRetry still owns every retry/backoff decision.
+  const logFetchFailure: NonNullable<Parameters<typeof fetchWithRetry>[3]> = (error, attempt, willRetry) => {
+    const err = error as any;
+    const status = err?.response?.status ?? err?.status;
+    const code = err?.code ? String(err.code) : undefined;
+    const rawMessage = err?.message ? String(err.message) : String(error);
+    const message = rawMessage.slice(0, 160);
+    const detail = [
+      status === undefined ? undefined : `http=${status}`,
+      code ? `code=${code}` : undefined,
+      message ? `err=${message}` : undefined,
+    ].filter(Boolean).join(' ');
+    const line = `   ${willRetry ? '↻ retry' : '✗ giving up'} list=${listId} page=${page} attempt=${attempt + 1} ${detail} willRetry=${willRetry}`;
+    if (willRetry) console.log(chalk.yellow(line));
+    else console.log(chalk.red(line));
+  };
 
   while (hasNext) {
     // Accept either a numeric/named list id ("4893", "1.Best_Books_Ever")
@@ -843,25 +871,31 @@ export async function scrapeListBooksDetailed(
       const response = await fetchWithRetry(url, {
         headers,
         timeout: TIMEOUT
-      });
+      }, undefined, logFetchFailure);
       const duration = Date.now() - start;
+      timings.fetch += duration;
       const bodyLen = typeof response.data === 'string' ? response.data.length : 0;
       lastStatus = response.status;
 
       console.log(chalk.gray(`   ${httpCallInfo(response.status, bodyLen, duration, ['listId', listId])} page=${page}`));
 
+      const parseStart = Date.now();
       const $ = cheerio.load(response.data);
 
       // List tags repeat identically on every page, so persist exactly once —
       // on the first page of the read. Still parsed on every page so a caller
       // inspecting a later page sees the list's tags.
       const listTags = parseListTags($);
+      timings.parse += Date.now() - parseStart;
       if (page === 1 && listTags.length > 0) {
+        const persistStart = Date.now();
         try {
           upsertListTags(listId, listTags);
         } catch (error) {
           // Never fail a crawl over the optional tag record.
           console.log(chalk.gray(`   (could not persist list tags for ${listId}: ${(error as any)?.message})`));
+        } finally {
+          timings.persist += Date.now() - persistStart;
         }
       }
 
@@ -869,30 +903,42 @@ export async function scrapeListBooksDetailed(
       // read — including a partial/capped crawl — so it is not gated on the
       // list_scrapes "completed crawl" ledger.
       if (page === 1) {
+        const metaParseStart = Date.now();
         const pageTitle = parseListTitle(response.data);
         if (pageTitle !== 'Unknown List') listName = pageTitle;
+        const listMeta = parseListMeta($);
+        timings.parse += Date.now() - metaParseStart;
+
+        const persistStart = Date.now();
         try {
-          upsertListMeta(listId, parseListMeta($));
+          upsertListMeta(listId, listMeta);
         } catch (error) {
           console.log(chalk.gray(`   (could not persist list meta for ${listId}: ${(error as any)?.message})`));
+        } finally {
+          timings.persist += Date.now() - persistStart;
         }
       }
 
       // Try to show total page count on first page
       if (page === 1) {
         // Look for "Page X of Y" or similar pagination text
+        const pageCountParseStart = Date.now();
         const pageText = $('.pagination a, .pagination span, .listPager').text();
         const totalPagesMatch = pageText.match(/of\s+(\d+)/);
+        timings.parse += Date.now() - pageCountParseStart;
         if (totalPagesMatch) {
           console.log(chalk.gray(`   (${totalPagesMatch[1]} pages total)`));
         }
       }
 
-      const pageBooks = parseListBookPage(response.data, page);
+      const booksParseStart = Date.now();
+      const pageBooks = parseListBookRows($, page);
+      timings.parse += Date.now() - booksParseStart;
 
       // Record membership for EVERY parsed row before dedupe/skip/author-sync.
       // Skipped-but-present books must never later look absent during
       // reconciliation. Page-local positions are globalized here.
+      const membershipStart = Date.now();
       upsertListBooks(pageBooks.map((book) => ({
         listId,
         bookId: book.id,
@@ -902,6 +948,7 @@ export async function scrapeListBooksDetailed(
         position: globalListPosition(page, book.position),
         reportedRank: book.reportedRank,
       })));
+      timings.persist += Date.now() - membershipStart;
 
       if (pageBooks.length === 0) {
         completed = true;
@@ -927,7 +974,9 @@ export async function scrapeListBooksDetailed(
       // Use the same real-anchor rule as the browser walker. A decorative
       // .next_page span/label on a one-page list must not trigger a phantom
       // page 2 that later looks like an untrustworthy empty page.
+      const paginationParseStart = Date.now();
       const pagination = parseListPagination(response.data);
+      timings.parse += Date.now() - paginationParseStart;
       if (pagination.hasNextPage) {
         if (page >= GOODREADS_LIST_PAGE_CAP) {
           // Goodreads hides deeper pages regardless of the declared book count.
@@ -941,7 +990,9 @@ export async function scrapeListBooksDetailed(
           reconcileEligible = false;
         } else {
           page++;
+          const waitStart = Date.now();
           await (options.waitBetweenPages ?? delay)();
+          timings.wait += Date.now() - waitStart;
         }
       } else {
         completed = true;
@@ -973,11 +1024,10 @@ export async function scrapeListBooksDetailed(
     }
   }
 
-  console.log(chalk.gray(`   ✅ List ${listId}: ${uniqueBooks.length} unique books across ${page} page${page === 1 ? '' : 's'}.`));
-
   // Reconcile only on a natural end or Goodreads' 100-page cap. Empty/repeated
   // pages, user budgets, and errors are ambiguous and leave gone_at untouched;
   // reconcileEligible is the single source of truth.
+  const finalPersistStart = Date.now();
   if (reconcileEligible) {
     reconcileListBooks(listId, { now: walkStartedAt, walkStartedAt });
     markListBooksReconciled(listId, {
@@ -994,6 +1044,9 @@ export async function scrapeListBooksDetailed(
   } catch (error) {
     // Ignore cache sync errors in scraper
   }
+  timings.persist += Date.now() - finalPersistStart;
+
+  console.log(chalk.gray(`   ✅ List ${listId}: ${uniqueBooks.length} unique books across ${page} page${page === 1 ? '' : 's'}. fetch=${fmtTiming(timings.fetch)} parse=${fmtTiming(timings.parse)} db=${fmtTiming(timings.persist)} wait=${fmtTiming(timings.wait)}`));
 
   return {
     books: uniqueBooks,

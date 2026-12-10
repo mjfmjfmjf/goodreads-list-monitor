@@ -6,7 +6,7 @@ vi.hoisted(() => {
 });
 
 import { getDb, closeDb } from './db.ts';
-import { buildCoverageGapQuery, shouldRescrapeUnknownTitle, saveBookPage, UNKNOWN_TITLE_RESCAN_DAYS } from './browserBookScrape.ts';
+import { buildCoverageGapQuery, buildMissingWorkIdQuery, shouldRescrapeUnknownTitle, saveBookPage, UNKNOWN_TITLE_RESCAN_DAYS } from './browserBookScrape.ts';
 import type { CheckpointRow } from './browserBookScrape.ts';
 import { computeRatingsStats } from './ratingsStats.ts';
 
@@ -62,6 +62,57 @@ describe('buildCoverageGapQuery', () => {
     expect(sql).toContain('LEFT JOIN book_page bp ON bp.book_id = b.id');
     expect(sql).toContain('b.is_work_rep = 1');
     expect(sql).toContain('bp.book_id IS NULL');
+    expect(sql).toContain('ORDER BY b.ratings DESC, b.id ASC');
+    expect(params).toEqual([10]);
+  });
+});
+
+describe('buildMissingWorkIdQuery', () => {
+  const seed = () => {
+    const db = getDb();
+    const now = '2026-09-10T00:00:00Z';
+    db.exec('DELETE FROM books; DELETE FROM book_page;');
+    const ins = db.prepare(
+      `INSERT INTO books (id, title, author, author_id, work_id, ratings, avg_rating, published, last_updated, first_seen, is_work_rep, is_bad, requires_auth)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    ins.run('m1', 'Null Work Top', 'A', 'a1', null, 2_000_000, 4.0, '2001', now, now, 0, 0, 0);
+    ins.run('m2', 'Empty Work Top', 'B', 'a2', '', 1_500_000, 4.0, '2002', now, now, 0, 0, 0);
+    ins.run('m3', 'Null Work Low', 'C', 'a3', null, 500_000, 3.5, '2003', now, now, 0, 0, 0);
+    ins.run('m4', 'Has Work', 'D', 'a4', 'w4', 3_000_000, 4.5, '2004', now, now, 1, 0, 0);
+    ins.run('m5', 'Already Scraped', 'E', 'a5', null, 2_500_000, 4.5, '2005', now, now, 0, 0, 0);
+    ins.run('m6', 'Flagged Bad', 'F', 'a6', null, 1_000_000, 4.0, '2006', now, now, 0, 1, 0);
+    ins.run('m7', 'Needs Auth', 'G', 'a7', null, 1_000_000, 4.0, '2007', now, now, 0, 0, 1);
+    db.prepare('INSERT INTO book_page (book_id, scraped_at) VALUES (?, ?)').run('m5', now);
+  };
+
+  it('picks books with no work_id and no book_page row, most ratings first', () => {
+    seed();
+    const { sql, params } = buildMissingWorkIdQuery({ limit: 100 });
+    const rows = getDb().prepare(sql).all(...params) as Array<{ id: string; ratings: number }>;
+    expect(rows.map(r => r.id)).toEqual(['m1', 'm2', 'm3']);
+  });
+
+  it('respects minRatings, limit, and random order', () => {
+    seed();
+    const floor = buildMissingWorkIdQuery({ limit: 100, minRatings: 1_000_000 });
+    const floorRows = getDb().prepare(floor.sql).all(...floor.params) as Array<{ id: string }>;
+    expect(floorRows.map(r => r.id)).toEqual(['m1', 'm2']);
+
+    const random = buildMissingWorkIdQuery({ limit: 2, sort: 'random' });
+    expect(random.sql).toContain('ORDER BY RANDOM()');
+    const randomRows = getDb().prepare(random.sql).all(...random.params) as Array<{ id: string }>;
+    expect(randomRows).toHaveLength(2);
+    for (const row of randomRows) expect(['m1', 'm2', 'm3']).toContain(row.id);
+  });
+
+  it('emits the missing work_id + missing book_page predicates in SQL', () => {
+    const { sql, params } = buildMissingWorkIdQuery({ limit: 10 });
+    expect(sql).toContain('LEFT JOIN book_page bp ON bp.book_id = b.id');
+    expect(sql).toContain("(b.work_id IS NULL OR b.work_id = '')");
+    expect(sql).toContain('bp.book_id IS NULL');
+    expect(sql).toContain('b.is_bad = 0');
+    expect(sql).toContain('b.requires_auth = 0');
     expect(sql).toContain('ORDER BY b.ratings DESC, b.id ASC');
     expect(params).toEqual([10]);
   });

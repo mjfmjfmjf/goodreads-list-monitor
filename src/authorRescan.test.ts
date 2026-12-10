@@ -73,6 +73,27 @@ describe('selectMultiPageAuthors', () => {
     expect(out.map((o) => o.name)).toEqual(['a2']);
   });
 
+  it('maxBooks caps qualifying books without dropping authors that have none', () => {
+    const cache = {
+      under: entry('1', { catalogPages: 5 }),
+      over: entry('2', { catalogPages: 3 }),
+      zero: entry('3', { catalogPages: 4 }),
+    };
+    const bookStats = {
+      '1': { topRatings: 100, newestYear: 2020, books: 12 },
+      '2': { topRatings: 200, newestYear: 2020, books: 120 },
+      '3': { topRatings: 50, newestYear: 2020, books: 0 },
+    };
+    const out = selectMultiPageAuthors(cache, {
+      ...base,
+      onlyUntouched: false,
+      sortBy: 'topRatings',
+      bookStats,
+      maxBooks: 29,
+    });
+    expect(out.map((o) => o.name)).toEqual(['under', 'zero']);
+  });
+
   it('onlyUntouched keeps only never-multi-page-crawled authors (no catalogPages)', () => {
     const cache = {
       done: entry('10', { catalogPages: 5, numRatings: '1000', averageRating: '4.1' }),
@@ -251,6 +272,17 @@ describe('selectStatlessAuthors (--rescanMissing)', () => {
     const out = selectStatlessAuthors(cache, { ...base, sortBy: 'topRatings', bookStats });
     // Sorted to the bottom, not dropped: an author-page-only row is still statless.
     expect(out.map((o) => o.name)).toEqual(['hasBooks', 'noBooks']);
+  });
+
+  it('maxBooks caps qualifying books in --rescanMissing too', () => {
+    const cache = { under: minted('1', 'under'), over: minted('2', 'over'), zero: minted('3', 'zero') };
+    const stats = {
+      '1': { topRatings: 10, newestYear: 2020, books: 12 },
+      '2': { topRatings: 900, newestYear: 2020, books: 120 },
+      '3': { topRatings: 1, newestYear: 2020, books: 0 },
+    };
+    const out = selectStatlessAuthors(cache, { ...base, sortBy: 'topRatings', bookStats: stats, maxBooks: 29 });
+    expect(out.map((o) => o.name)).toEqual(['under', 'zero']);
   });
 
   it('skips authors that already have any author-page stats', () => {

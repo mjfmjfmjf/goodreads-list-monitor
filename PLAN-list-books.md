@@ -241,20 +241,43 @@ Add fixed-limit pages to `src/publishSite.ts` (limit 1000, like
 `LIST_BOOK_RATING_SPLIT = 1000` next to the report definitions so the share
 reports and rating buckets can be tuned in one place.
 
-Per the owner's 2026/11/26 correction, **only** `most-lists` and
-`most-list-votes` are split by cached ratings. Each now has a nav page for
-fewer than 1000 ratings (`books/<report>-under-1000-ratings`) and one for 1000
-or more (`books/<report>-1000-plus-ratings`); NULL ratings are treated as 0 and
-land in the under bucket. Their original combined URLs are still published for
-bookmarks but are not in the nav. `books/highest-list-score` is deliberately
-unchanged and remains in the nav.
+Per the owner's 2026/11/26 correction, only `most-lists` and
+`most-list-votes` were initially split by cached ratings. On 2026/11/28 the
+owner added `highest-list-rating-ratio` to the split set, and later that day
+refined all three families into three buckets: `<1k` ratings
+(`books/<report>-under-1000-ratings`), `1k–99,999` ratings
+(`books/<report>-1000-99999-ratings`), and `100k+` ratings
+(`books/<report>-100000-plus-ratings`). For the first two families, NULL
+ratings are treated as 0 and land in the under bucket; the ratio pages exclude
+missing and zero ratings because they have no denominator. The old
+`books/<report>-1000-plus-ratings` URLs stay published for bookmarks with their
+original `>=1000` meaning, but are no longer in the nav. The original combined
+URLs for `most-lists`/`most-list-votes` are likewise bookmarks-only.
+`books/highest-list-score` is deliberately unchanged and remains in the nav.
 
-- `books/most-lists` (plus the two rating-bucketed variants) — `GROUP BY
+The nine split pages add a sortable `List rating ratio` column:
+`100 × list count ÷ cached Goodreads ratings`, rendered to two decimals (e.g.
+`0.36` or `14.38`) and `—` when ratings are missing or zero. The full-precision
+value is stored in `data-list-rating-ratio` so sorting is not tied to display
+rounding. All three ratio pages lead with this column and default-sort by it
+descending; the combined legacy pages, the old `1k+` URLs, and the
+creator-only unreviewed page keep their original columns.
+
+A Creator-only personal variant, `unreviewed-most-lists-1000-plus-ratings.html`,
+loads the already-limited `most-lists-1000-plus-ratings` rows and removes books
+whose ids or normalized title/author match entries with written review text in
+the downloaded library export. The title/author fallback handles Goodreads'
+different edition ids for the same book. It reuses the same intro/table/sort
+script, states how many books were removed, and is
+linked only from `docs/CREATOR.md`; it never refills the ranking below rank
+1,000.
+
+- `books/most-lists` (plus the three rating-bucketed variants) — `GROUP BY
   book_id` over active rows (`gone_at IS NULL`), ordered by list count desc,
   then book_id; show title (from `books`), count, and cached `#ratings`. Both
   numeric columns are click-to-sort client side. Answers "which books are
   curated most broadly?"
-- `books/most-list-votes` (plus the two rating-bucketed variants) — `SUM(votes)
+- `books/most-list-votes` (plus the three rating-bucketed variants) — `SUM(votes)
   AS total_votes` grouped by book over
   active rows with `votes IS NOT NULL`, ordered by total desc, then book_id;
   show book title, total votes, how many lists contributed, and cached
@@ -262,6 +285,14 @@ unchanged and remains in the nav.
   books got the most votes across all tracked lists". Caveat to state in the
   report intro: this sums per-list vote counts, so the same voter on two lists
   counts twice — it is votes cast across lists, not unique voters.
+- `books/highest-list-rating-ratio` (plus the three rating-bucketed variants) —
+  group active memberships by book over rows with `books.ratings > 0`, then
+  order by `100 × COUNT(*) / ratings` descending (ties: list count desc, numeric
+  book id). Show the ratio first, then list count and cached ratings; all three
+  columns are click-to-sort and the page defaults to ratio descending. Buckets
+  are ratings 1–999, 1,000–99,999, and ≥ 100,000; missing/zero ratings are
+  excluded entirely because no ratio exists. Intro must state that cached
+  ratings may be stale and each membership counts once.
 - `books/highest-list-score` — per book, its highest observed `score` on any
   active list (with the list that produced it, plus that row's votes, **vote
   share** — same join/guards as the share report below, NULL when unusable,
@@ -327,15 +358,17 @@ unchanged and remains in the nav.
   that has fresh metadata and tracked top-1% memberships actually feeding the
   report.
 
-The nav exposes the two bucketed variants of the first two reports unchanged
-plus `highest-list-score`, `highest-vote-share`, `votes-vs-ratings`, and
+The nav groups the split pages into three compact labelled rows:
+`Most Lists: <1k, 1k-100k, 100k+`, `Most List Votes: <1k, 1k-100k, 100k+`, and
+`Highest List/Rating: <1k, 1k-100k, 100k+`, followed by an `other:` row with
+`highest-list-score`, `highest-vote-share`, `votes-vs-ratings`, and
 `high-rank-on-popular-lists`; `publishSite.test.ts` fixtures cover the rating
 split, a row with `votes > num_voters` that must be excluded, and tied
-scores/vote shares that must break deterministically. The bucket filter is
-`COALESCE(books.ratings, 0) < 1000` or `>= 1000` in the report SQL; share is
-still derived in SQL and never stored. Every report intro should note the
-population it covers, including whether the source lists ended at Goodreads'
-reachable cap.
+scores/vote shares that must break deterministically. The bucket filters are
+`COALESCE(books.ratings, 0) < 1000`, `>= 1000 AND < 100000`, and `>= 100000` in
+the report SQL (plus the legacy `>= 1000` URLs); share is still derived in SQL
+and never stored. Every report intro should note the population it covers,
+including whether the source lists ended at Goodreads' reachable cap.
 
 ## Export / import
 
@@ -385,6 +418,207 @@ reconciliation/ledger stamping to the scraper's `reconcileEligible` gate. Pure
 unit tests cover queue selection/order, dry run, multi-page reads, the
 natural/site-cap/user-cap/throttle/gone paths, and pacing. No live run has been
 performed by the AI.
+
+### Memory/speed investigation (2026/11/28)
+
+Live owner diagnostics showed the run is network-bound, not CPU- or
+SQLite-bound. Normal list pages take ~4–6s; occasional ~40s pages are a 30s
+`ECONNABORTED` (`timeout of 30000ms exceeded`) followed by one successful retry,
+now visible as `↻ retry list=… page=… attempt=… code=… err=… willRetry=true`.
+Per-list breakdowns confirm `fetch=` dominates while `parse=` and `db=` are
+usually well under 2s. `fetchWithRetry` actually backs off 6s/12s/24s/48s
+(despite a stale `// 3s, 6s, 12s` comment). **Do not change retry counts,
+backoff, timeout, or pacing to "fix" slowness**; the priority is avoiding an
+OOM/crash, and politeness is non-negotiable.
+
+Instrumentation added: `[mem …]` snapshots every `MEMORY_LOG_EVERY = 25` lists,
+per-list `fetch=… parse=… db=… wait=…`, and retry lines through
+`fetchWithRetry`'s `onFailure` hook. The snapshot logs heap, old space, large
+object space, RSS/maxRSS, external memory, buffers, and allocated memory.
+
+Measurements from the owner's live run restarted Sat Nov 28 13:54:14 PST 2026
+(queue 113,350 lists; new code confirmed by `[gc …]` and retry lines):
+
+- `[mem 0/113,350]`: `heap=80.5MiB`, `old=39.7MiB`, `large=22.3MiB`,
+  `rss=624.1MiB`, `maxRSS=624.1MiB`, `ext=3.8MiB`, `bufs=0.1MiB`,
+  `malloc=1.0MiB`, `peak=9.9MiB`, `contexts=1`.
+- `[mem 25/113,350]`: `heap=168.5MiB (+88.0MiB)`, `old=66.1MiB`,
+  `large=84.1MiB`, `rss=220.5MiB`, `maxRSS=670.4MiB`.
+- `[mem 50/113,350]`: `heap=222.2MiB (+53.7MiB)`, `old=72.0MiB`,
+  `large=139.4MiB`, `rss=214.5MiB`, `maxRSS=670.4MiB`.
+- `[mem 300/113,350]`: `heap=777.7MiB (+58.1MiB)`, `old=77.1MiB`,
+  `large=680.9MiB`, `rss=310.8MiB`, `maxRSS=670.4MiB`.
+- `[mem 325/113,350]`: `heap=817.7MiB (+40.0MiB)`, `old=72.1MiB`,
+  `large=733.3MiB`, `rss=374.7MiB`, `maxRSS=670.4MiB`.
+- `[mem 375/113,350]`: `heap=970.2MiB (+36.5MiB)`, `old=106.1MiB`,
+  `large=845.5MiB`, `rss=242.4MiB`, `maxRSS=670.4MiB`.
+- `[mem 475/113,350]`: `heap=1196.1MiB (+29.0MiB)`, `old=122.5MiB`,
+  `large=1063.8MiB`, `rss=312.1MiB`, `maxRSS=670.4MiB`.
+- At `[482/113,350]`: `[gc 25 list(s) / 74 page(s)]` `heap=1170.2 → 1123.4MiB`,
+  `large=1082.5 → 1078.0MiB`.
+- GC samples: `10 lists / 100 pages` `heap=189.3 → 96.1MiB`,
+  `large=53.3 → 51.0MiB`; `13 lists / 115 pages` `171.5 → 123.0MiB`,
+  `83.0 → 78.1MiB`; `14 lists / 102 pages` `196.7 → 154.7MiB`,
+  `112.4 → 110.0MiB`; `14 lists / 107 pages` `240.5 → 185.5MiB`,
+  `142.8 → 140.5MiB`; `25 lists / 96 pages` `757.9 → 688.3MiB`,
+  `647.4 → 642.9MiB`; `25 lists / 99 pages` `845.8 → 738.8MiB`,
+  `698.9 → 693.4MiB`; `25 lists / 97 pages` `848.6 → 796.6MiB`,
+  `753.7 → 751.4MiB`; `25 lists / 74 pages` `1170.2 → 1123.4MiB`,
+  `1082.5 → 1078.0MiB`.
+
+Interpretation: forced GC is doing its job on regular heap (40–107MiB reclaimed
+per sample, with the heap now sawtoothing around 690–1196MiB) and old space/RSS
+look stable. The remaining risk is `large_object_space`: it only drops 2–5.5MiB
+per GC and still grows about 2.2MiB/list (~0.33MiB/page). From lists 50 to 475
+it rose 139.4 → 1063.8MiB (+924.4MiB over 425 lists); the 375 → 475 window
+(845.5 → 1063.8MiB over 100 lists) is +2.18MiB/list, and 475 → 482 post-GC
+(1063.8 → 1078.0MiB over 7 lists) is +2.03MiB/list. If that trend held, the
+~4GiB heap ceiling would be reached around 1,850–1,950 lists, well short of
+113,350; at list 482 the remaining headroom in this process is only
+~1,350–1,450 lists.
+
+Ruled out by the above: parse time, SQLite writes, per-vote allocations,
+retained book arrays (`results` stores only tiny summaries), and native
+buffers/external memory. The book/list xref did not add a second leak:
+`upsertListBooks` uses one cached autocommit statement and per-page observation
+objects that go out of scope, while `allBooks` is local to one list walk and is
+released on return. The leak is in the long-lived process: growth tracks page
+content retained in V8's large object space, so a fresh process resets it.
+
+### Memory-leak investigation log
+
+Keep hypotheses and results here so they are not re-tested. No live scraper was
+run for any experiment below; both string tests were offline Node scripts.
+
+- **Xref writer retains page data** — inspected `src/listBooks.ts` and
+  `src/listBookBackfill.ts`: `upsertListBooks()` uses one cached autocommit
+  statement, per-page observation objects go out of scope, and `results.push()`
+  stores only tiny per-list summaries. **Verdict: not the source.**
+- **Module-level author cache retains list books** — `authorPage1Cache` and
+  `failedAuthorPagesRun` are used only by the single-book author-page path; the
+  list walker calls `syncAuthorsToCache(uniqueBooks, {}, source)` with a fresh
+  per-call memo. **Verdict: not the source.**
+- **`fetchWithRetry` retains Axios responses** — `response`/`lastError` are
+  locals; `caughtError` is set only on a non-fatal error and is not copied into
+  the retained `results` summaries. **Verdict: not a cumulative source for the
+  normal `ok`/`capped` lists that dominate the growth.**
+- **`parseListTitle` regex capture pins the 1.1MB HTML body as a V8 sliced
+  string** — an early offline `large_object_space` check appeared to reject
+  this, but that check only compared total space before/after release and did
+  not inspect parent edges. The heap snapshots below **confirm** this is the
+  leak. **Verdict: confirmed source.**
+- **Cheerio `.text()`/`.attr()` values pin the HTML body as slices** — offline
+  test: 200 iterations over a synthetic 1.1MB parent, retaining `title`,
+  `href`, and `itemprop=name` values at 20, 200, and 2000 characters.
+  `large_object_space` stayed **0.3MiB retained/released** in all three cases.
+  **Verdict: rejected.**
+
+Owner observation (2026/11/28): months of other scrapers have not OOMed; only
+this script does, and only since the parser changed in `ab8d538`. The diff shows
+`ab8d538` replaced the inline `.tableList .bookTitle` loop with
+`parseListBookPage()`/`cheerio.load()` and added the xref writer. Our uncommitted
+change removed the duplicate `cheerio.load()` (one shared DOM per page) and the
+growth continued, so the retained object is **not simply the extra DOM per
+page**.
+
+### Heap snapshots: exact leak confirmed
+
+With owner approval, the Node inspector was attached to the running PID with
+`SIGUSR1` and two heap snapshots were taken offline via CDP (progress 514 → 540):
+`heap-1.heapsnapshot` and `heap-2.heapsnapshot` in the opencode temp dir. No code
+change and no restart was needed. The first analyzer had two schema bugs — V8's
+`to_node` is a flattened **node-field offset** (divide by `node_fields.length`),
+and the edge label key is `name_or_index` — which made arrays look like page-body
+retainers. With those fixed:
+
+- 26 new large strings between snapshots: **58.1MiB over 26 lists (~2.2MiB/list)**.
+- Those strings are full Goodreads HTML bodies (`<!DOCTYPE html>…`).
+- Retainer chain, repeated for every new body:
+
+  ```text
+  string "<!DOCTYPE html>…"  (~2.3MiB, UTF-16)
+    <- internal "parent" from sliced string
+      <- property "listName" from object
+        <- element "519" from object "Array" id=463001
+          <- context "results" from object "system / Context" id=296463
+  ```
+
+- `results` is the `ListBookBackfillResult[]` declared in
+  `src/listBookBackfill.ts` and returned at the end of the run. Each
+  `results.push({ listId, listName: result.listName, … })` stores the sliced
+  `<title>` capture returned by `parseListTitle(response.data)`
+  (`src/scraper.ts:907`, returned at `src/scraper.ts:1053`). Because a V8 sliced
+  string keeps its parent, **one small `listName` pins one full ~2.2MiB page
+  body per list** for the entire process lifetime. That is the OOM.
+- The earlier "~2.2MiB ≈ two page bodies" estimate was a units error: Goodreads
+  reports ~1.1MB characters, which V8 stores as ~2.2MiB UTF-16. It is one body
+  per list.
+- Secondary slices such as `nextPageHref` appear in generator contexts, but
+  they are transient and are not the cumulative growth.
+- The 113,353-element arrays `id=296449`/`id=462993` are `candidates` and
+  `queue` holding short list-ID strings. They are **not** page-body retainers;
+  that ambiguity is resolved.
+
+Offline two-byte reproduction (100 iterations, each a ~2.2MiB UTF-16 parent):
+
+| returned value | `large_object_space` retained |
+| --- | ---: |
+| raw regex capture | 104.9MiB |
+| `s.split('').join('')` | 0.0MiB |
+| `Array.from(s).join('')` | 0.0MiB |
+| `s.normalize()` | 103.9MiB |
+| `JSON.parse(JSON.stringify(s))` | 0.0MiB |
+
+This also explains why the earlier one-byte offline test was misleading: V8
+copies short captures from one-byte parents but slices from two-byte parents.
+
+Fix applied: `parseListTitle()` now returns `cleaned.split('').join('')`, a
+fresh flat copy with identical UTF-16 code units. This keeps
+`listPageTitle.ts` browser-safe; a Node `Buffer` copy would not. A narrower fix
+at `results.push()` would have stopped the backfill leak but left other
+`parseListTitle()` callers exposed.
+
+`src/listPageTitle.test.ts` adds a regression check: it spawns a child Node
+process with `--expose-gc`, retains 50 regex-captured titles from two-byte
+1.1M-character parents (raw control) and 50 `parseListTitle()` results, and
+asserts the parser retains less than one fifth of the control's
+`large_object_space`. It also checks suffix/count stripping and exact Unicode
+preservation.
+
+Verified 2026/11/28 after the patch: `./runUnitTests.sh` passed
+`105 test files / 1,420 tests`, `tsc --noEmit` clean, offline CLI smoke `2/2`.
+Focused `src/listPageTitle.test.ts` passed `3/3` (including the memory check in
+461ms). `git diff --check` has only the pre-existing trailing-blank-line
+warning in `docs/report-notes/works-en-highest-variance-min-100k.md`.
+
+The old backfill process has been stopped by the owner. Restarting the backfill
+with the patched code is the remaining step; the running process cannot pick up
+the fix without a restart.
+
+Implemented mitigations: `parseListBookRows($, page)` reuses one Cheerio DOM
+per page rather than repeatedly parsing rows; `global.gc()` runs every
+`GC_EVERY_PAGES = 100` pages or `GC_EVERY_LISTS = 25` short/error-only lists;
+`--expose-gc` is enabled only in the `list-book-backfill` npm script. No retry,
+timeout, or backoff behavior was changed.
+
+At the owner's request on 2026/11/28, pacing defaults were reduced 25% in
+`listBookBackfill.sh`: `GOODREADS_LIST_BOOK_BACKFILL_PAGE_DELAY_MS` and
+`GOODREADS_LIST_BOOK_BACKFILL_DELAY_MS` default to `750,1500` instead of
+`1000,2000`. Explicit env values still win, and the range remains well above
+`delay()`'s 0.1s floor. This takes effect only on the next start.
+
+The earlier decision to restart in ~250-list chunks is superseded by the
+flat-string fix: `results[].listName` no longer pins page bodies, so
+`large_object_space` should stay flat and a fresh process is no longer needed
+to reset it. Chunk restarts remain safe but are no longer the primary
+mitigation. Lowering `GC_EVERY_PAGES` from 100 to 50 is also unnecessary.
+
+Pace estimate from the 363–378 window (16 lists, 452s, 70 pages, 6,049 books =
+28.25s/list, 4.38 pages/list, 378 books/list): at list 482 there are 112,868
+lists left, or ~494k page fetches and ~42.7M book sightings. That is ~36.9 days
+continuous 24/7 at the observed rate (range ~26.1 days at 20s/list to ~45.7 days
+at 35s/list); double for 12h/day. This estimate predates the 25% pacing
+reduction and the flat-string fix; chunk restarts add only minutes, not days.
 
 The existing `list-meta-backfill` is deliberately page-1-only, and its queue is
 "lists missing metadata" — once a list's header is filled it drops out, so it

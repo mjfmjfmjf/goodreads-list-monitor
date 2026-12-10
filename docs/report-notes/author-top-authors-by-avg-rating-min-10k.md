@@ -1,3 +1,3 @@
 ## How to read this report
 
-PLACEHOLDER — Explain that {{report}} ranks authors by average rating after requiring at least 10,000 ratings in the local cache. Mention that the threshold is applied to cached ratings counts and that the ranking is not a live Goodreads leaderboard.
+DRAFT NOTE: {{report}} ranks authors by highest average rating after requiring at least 10,000 cumulative ratings, so widely read authors dominate rather than small-sample outliers. Columns show rank, author, average rating, total ratings, reviews, shelved count, and catalog pages. Figures reflect the latest cached author-profile scrape and move as authors are rescraped.

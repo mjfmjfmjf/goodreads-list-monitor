@@ -29,6 +29,7 @@ export interface YearInBooksOptions {
   requireReviews?: boolean;
   live?: boolean;
   userId?: string;
+  maxPages?: string | number;
   vote?: boolean;
   voteBooks?: string;
 }
@@ -775,7 +776,8 @@ export async function runYearInBooks(options: YearInBooksOptions = {}): Promise<
       console.log(chalk.gray(`   (No --year given; using current year: ${year})`));
     }
     const config = loadConfig();
-    const result = await fetchLiveYearReads(options.userId, year, { cookie: config.cookie });
+    const maxPages = options.maxPages !== undefined ? parseInt(String(options.maxPages), 10) : undefined;
+    const result = await fetchLiveYearReads(options.userId, year, { cookie: config.cookie, maxPages });
     if (result.stoppedReason === 'error' || result.entries.length === 0) {
       console.error(chalk.red.bold(
         result.error
@@ -783,6 +785,9 @@ export async function runYearInBooks(options: YearInBooksOptions = {}): Promise<
           : `No books read in ${year} for user ${options.userId} (or the review list requires the login cookie / is private).`
       ));
       process.exit(1);
+    }
+    if (result.stoppedReason === 'max-pages') {
+      console.log(chalk.yellow(`   ⚠️  Live review-list walk hit the page cap (${result.pagesFetched} pages). Results may be incomplete; pass --maxPages to fetch more.`));
     }
     library = {
       sourcePath: `live review-list (user ${options.userId}, read_at ${year})`,

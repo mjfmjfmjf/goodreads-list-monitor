@@ -1,5 +1,6 @@
 import chalk from 'chalk';
 import { getDb } from './db.ts';
+import { streamRows } from './storage.ts';
 
 // Prototype scope: only work-representative books ABOVE minRatings (default
 // 1,000,000 for the preview). The planned reports will use 1,000 and a top-2000
@@ -17,6 +18,10 @@ export interface GenreWork {
   workId: string | null;
   ratings: number;
   genres: string[];
+  // Publication year from books.published (the leading four digits when the
+  // value is a real YYYY or YYYY.MM.DD date; partial strings like "20.0" and
+  // "199." are ignored). Used by the genre-by-year report.
+  year?: number;
 }
 
 export interface GenreStatRow {
@@ -84,12 +89,82 @@ export function sortGenreStats(rows: GenreStatRow[], by: GenreSortField): GenreS
   });
 }
 
+// Genre report by publication year: one row per year, each with the same
+// position-weighted stats as the all-years report. Kept as a separate helper
+// so the existing single-table report does not need to carry year buckets.
+export interface GenreYearRow {
+  year: number;
+  works: number;
+  genres: Map<string, GenreStatRow>;
+}
+
+export function aggregateGenreStatsByYear(works: GenreWork[]): GenreYearRow[] {
+  const byYear = new Map<number, GenreWork[]>();
+  for (const work of works) {
+    if (work.year === undefined) continue;
+    const bucket = byYear.get(work.year);
+    if (bucket) bucket.push(work);
+    else byYear.set(work.year, [work]);
+  }
+  return [...byYear.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([year, yearWorks]) => ({
+      year,
+      works: yearWorks.length,
+      genres: new Map(aggregateGenreStats(yearWorks).map((row) => [row.name, row])),
+    }));
+}
+
 interface GenreBookRow {
   id: string;
   work_id: string | null;
   ratings: number;
   genres: string;
   is_work_rep: number;
+  published: string | null;
+}
+
+// Books.published is mostly YYYY or YYYY.MM.DD, but a handful of dirty values
+// look like "199." / "20.0"; require a full four-digit year and a non-digit
+// boundary so those never leak into a report year.
+export function parseGenrePublishedYear(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const match = /^(\d{4})(?:\D|$)/.exec(value);
+  if (!match) return null;
+  return parseInt(match[1], 10);
+}
+
+// Count deduped English works per year from the same source as the English
+// works reports: one row per work_id, taking the highest-ratings edition whose
+// book_page.language is exactly 'English'. Years are derived from published.
+export function countEnglishWorksByYear(options: { minYear?: number; maxYear?: number } = {}): Map<number, number> {
+  const minYear = options.minYear ?? 1000;
+  const maxYear = options.maxYear ?? 9999;
+  const counts = new Map<number, number>();
+  const sql = `
+    WITH english AS (
+      SELECT b.work_id, b.published, b.ratings,
+             ROW_NUMBER() OVER (
+               PARTITION BY b.work_id
+               ORDER BY b.ratings DESC, CAST(b.id AS INTEGER) ASC
+             ) AS rn
+      FROM book_page bp
+      JOIN books b ON b.id = bp.book_id
+      WHERE bp.language = 'English'
+        AND b.work_id IS NOT NULL AND b.work_id != ''
+    )
+    SELECT published
+      FROM english
+     WHERE rn = 1
+       AND published GLOB '[0-9][0-9][0-9][0-9]*'
+       AND (length(published) = 4 OR substr(published, 5, 1) NOT GLOB '[0-9]')
+  `;
+  for (const row of streamRows<{ published: string | null }>(sql)) {
+    const year = parseGenrePublishedYear(row.published);
+    if (year === null || year < minYear || year > maxYear) continue;
+    counts.set(year, (counts.get(year) ?? 0) + 1);
+  }
+  return counts;
 }
 
 function parseGenres(raw: string): string[] {
@@ -109,7 +184,7 @@ function parseGenres(raw: string): string[] {
 export function loadWorksWithGenres(minRatings: number, inclusive = false): GenreWork[] {
   const rows = getDb()
     .prepare(
-      `SELECT id, work_id, ratings, genres, is_work_rep
+      `SELECT id, work_id, ratings, genres, is_work_rep, published
        FROM books INDEXED BY idx_books_ratings
        WHERE ratings ${inclusive ? '>=' : '>'} ? AND genres LIKE '[%'`,
     )
@@ -132,6 +207,7 @@ export function loadWorksWithGenres(minRatings: number, inclusive = false): Genr
     workId: row.work_id,
     ratings: row.ratings,
     genres: parseGenres(row.genres),
+    year: parseGenrePublishedYear(row.published) ?? undefined,
   }));
 }
 

@@ -41,9 +41,40 @@ export function detectLoggedInMarkers(
   return { loggedIn: false };
 }
 
+const BLOCKED_RESOURCE_TYPES = new Set(['image', 'stylesheet', 'font', 'media']);
+const BLOCKED_HOST_FRAGMENTS = [
+  'doubleclick',
+  'amazon-adsystem',
+  'google-analytics',
+  'googletagmanager',
+  'facebook.net',
+  'facebook.com/tr',
+  'sentry.io',
+  'scorecardresearch',
+];
+
+// Block heavy subresources and common third-party ad/analytics requests that
+// don't affect the HTML/DOM data we scrape. __NEXT_DATA__ and page text are in
+// the initial document, so this is safe for domcontentloaded scraping.
+export async function blockHeavyResources(context: BrowserContext): Promise<void> {
+  await context.route('**/*', (route) => {
+    const request = route.request();
+    const type = request.resourceType();
+    if (BLOCKED_RESOURCE_TYPES.has(type)) return route.abort();
+
+    const url = request.url();
+    for (const fragment of BLOCKED_HOST_FRAGMENTS) {
+      if (url.includes(fragment)) return route.abort();
+    }
+    return route.continue();
+  });
+}
+
 export async function launchBrowserProfile(): Promise<BrowserContext> {
   fs.ensureDirSync(path.dirname(BROWSER_PROFILE_DIR));
-  return chromium.launchPersistentContext(BROWSER_PROFILE_DIR, { headless: false });
+  const context = await chromium.launchPersistentContext(BROWSER_PROFILE_DIR, { headless: false });
+  await blockHeavyResources(context);
+  return context;
 }
 
 // Load the hub page and check the header for signed-in markers. Returns

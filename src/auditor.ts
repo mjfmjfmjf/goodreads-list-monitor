@@ -1,7 +1,8 @@
 import chalk from 'chalk';
 import fs from 'fs-extra';
 import path from 'path';
-import { scrapeListBooks, scrapeBookDetails, scrapeShelfBooks } from './scraper.ts';
+import { scrapeListBooks, scrapeBookDetails, scrapeShelfBooks, type BookMetadata } from './scraper.ts';
+import { globalListPosition } from './listBooks.ts';
 import { loadState, saveState, getBook, upsertBook, syncBooksToCache } from './storage.ts';
 import type { BookCache, CachedBook } from './storage.ts';
 import { getDb } from './db.ts';
@@ -10,6 +11,16 @@ import { RegexCriterion, matchesRegex } from './bookMatch.ts';
 import { parseSeriesPos, matchesSeriesPos, SERIES_POS_STANDALONE } from './seriesPos.ts';
 
 const AUDIT_REPORT = path.join(process.cwd(), 'auditReport.txt');
+
+// Audit messages should show the position a reader sees on Goodreads: the
+// displayed td.number is the global competition rank. Parsed positions are
+// page-local row ordinals (1..100 on each page), so printing one directly made
+// page-4 books look like they were at positions 1..100. Prefer the displayed
+// rank and fall back to globalizing the row ordinal when it is absent.
+export function displayListPosition(book: Pick<BookMetadata, 'reportedRank' | 'page' | 'position'>): number {
+  if (book.reportedRank !== undefined) return book.reportedRank;
+  return globalListPosition(book.page ?? 1, book.position);
+}
 
 export interface AuditOptions {
   min?: string;
@@ -446,7 +457,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
           const bookLink = formatBookLink(book.title, book.id);
           const authorStr = book.author ? ` by ${book.author}` : '';
           const avgStr = book.avgRating ? `, Avg: ${book.avgRating}` : '';
-          console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Ratings: ${book.ratings}${avgStr}, Pos: ${book.position})`));
+          console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Ratings: ${book.ratings}${avgStr}, Pos: ${displayListPosition(book)})`));
           await appendToAuditReport(listTitle, `[${reason}] ${book.title}${authorStr} [ID: ${book.id}] (${book.ratings} ratings${avgStr})`);
           outliersFound++;
           if (tooFew) tooFewRatings.push(bookLink);
@@ -522,7 +533,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
           const bookLink = formatBookLink(book.title, book.id);
           const authorStr = book.author ? ` by ${book.author}` : '';
           const avgStr = bookData.avgRating ? `, Avg: ${bookData.avgRating}` : '';
-          console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Published: ${bookData.published}${avgStr}, Pos: ${book.position})`));
+          console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Published: ${bookData.published}${avgStr}, Pos: ${displayListPosition(book)})`));
           await appendToAuditReport(listTitle, `[${reason}] ${book.title}${authorStr} [ID: ${book.id}] (Published: ${bookData.published}${avgStr})`);
           outliersFound++;
           if (tooEarly || isUnknown) tooEarlyYears.push(bookLink);
@@ -535,7 +546,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
         if (!book.avgRating) {
           const bookLink = formatBookLink(book.title, book.id);
           const authorStr = book.author ? ` by ${book.author}` : '';
-          console.log(chalk.red.bold(`   ❌ OUTLIER: [MISSING AVG RATING] ${bookLink}${authorStr} (Pos: ${book.position})`));
+          console.log(chalk.red.bold(`   ❌ OUTLIER: [MISSING AVG RATING] ${bookLink}${authorStr} (Pos: ${displayListPosition(book)})`));
           await appendToAuditReport(listTitle, `[MISSING AVG RATING] ${book.title}${authorStr} [ID: ${book.id}]`);
           outliersFound++;
           tooLowAvg.push(bookLink);
@@ -547,7 +558,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
             const reason = tooLow ? 'LOW AVG RATING' : 'HIGH AVG RATING';
             const bookLink = formatBookLink(book.title, book.id);
             const authorStr = book.author ? ` by ${book.author}` : '';
-            console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Avg: ${book.avgRating || 'None'}, Pos: ${book.position})`));
+            console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Avg: ${book.avgRating || 'None'}, Pos: ${displayListPosition(book)})`));
             await appendToAuditReport(listTitle, `[${reason}] ${book.title}${authorStr} [ID: ${book.id}] (Avg: ${book.avgRating || 'None'})`);
             outliersFound++;
             if (tooLow) tooLowAvg.push(bookLink);
@@ -560,7 +571,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
       if (isRegexAudit && !matchesRegex(book, regexCriterion)) {
         const bookLink = formatBookLink(book.title, book.id);
         const authorStr = book.author ? ` by ${book.author}` : '';
-        console.log(chalk.red.bold(`   ❌ OUTLIER: [REGEX MISMATCH] ${bookLink}${authorStr} (Pos: ${book.position})`));
+        console.log(chalk.red.bold(`   ❌ OUTLIER: [REGEX MISMATCH] ${bookLink}${authorStr} (Pos: ${displayListPosition(book)})`));
         await appendToAuditReport(listTitle, `[REGEX MISMATCH] ${book.title}${authorStr} [ID: ${book.id}]`);
         outliersFound++;
         regexMismatch.push(bookLink);
@@ -575,7 +586,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
           const reason = `Expected ${expected}, got ${actual}`;
           const bookLink = formatBookLink(book.title, book.id);
           const authorStr = book.author ? ` by ${book.author}` : '';
-          console.log(chalk.red.bold(`   ❌ OUTLIER: [SERIES POSITION] ${bookLink}${authorStr} (${reason}, Pos: ${book.position})`));
+          console.log(chalk.red.bold(`   ❌ OUTLIER: [SERIES POSITION] ${bookLink}${authorStr} (${reason}, Pos: ${displayListPosition(book)})`));
           await appendToAuditReport(listTitle, `[SERIES POSITION] ${book.title}${authorStr} [ID: ${book.id}] (${reason})`);
           outliersFound++;
           seriesPosMismatch.push(bookLink);
@@ -652,7 +663,7 @@ export async function runAudit(listId: string, options: AuditOptions): Promise<A
           : `SHELVED ${out.count} < ${minShelves}`;
         const bookLink = formatBookLink(book.title, book.id);
         const authorStr = book.author ? ` by ${book.author}` : '';
-        console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Pos: ${book.position})`));
+        console.log(chalk.red.bold(`   ❌ OUTLIER: [${reason}] ${bookLink}${authorStr} (Pos: ${displayListPosition(book)})`));
         await appendToAuditReport(listTitle, `[${reason}] ${book.title}${authorStr} [ID: ${book.id}]`);
         outliersFound++;
         belowTagShelves.push(bookLink);

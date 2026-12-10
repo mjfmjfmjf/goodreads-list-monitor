@@ -7,7 +7,7 @@ import { USER_AGENT } from './scraper.ts';
 
 const TIMEOUT = 30000;
 const PER_PAGE = 100;
-const MAX_PAGES = 8;
+const MAX_PAGES = 20;
 
 const MONTHS: Record<string, string> = {
   january: '01', jan: '01',
@@ -371,6 +371,62 @@ export async function fetchLiveYearReads(
 
     // With read_at=YYYY, deeper pages are still within the year, so keep going
     // until we get an empty page or hit the page cap.
+    if (page < maxPages) await delay();
+  }
+
+  return { entries, pagesFetched, stoppedReason: 'max-pages' };
+}
+
+// Builds a read list across all years from the review-list page (shelf=read),
+// no CSV export needed — usable for other people's public profiles. Goodreads
+// redirects anonymous review-list requests to a "Sign in" interstitial, so the
+// stored login cookie is required.
+export async function fetchLiveAllReads(
+  userId: string,
+  opts: { maxPages?: number; cookie?: string } = {}
+): Promise<LiveYearResult> {
+  const maxPages = opts.maxPages || MAX_PAGES;
+  const seenIds = new Set<string>();
+  const entries: LibraryEntry[] = [];
+
+  let pagesFetched = 0;
+  for (let page = 1; page <= maxPages; page++) {
+    pagesFetched = page;
+    let html: string;
+    console.log(chalk.gray(`   Fetching review-list page ${page} (shelf=read, user ${userId})...`));
+    try {
+      const headers: any = { 'User-Agent': USER_AGENT };
+      if (opts.cookie) headers['Cookie'] = opts.cookie;
+      const response = await fetchWithRetry(
+        buildReviewListUrl(userId, page),
+        { headers, timeout: TIMEOUT },
+        2,
+        (error, attempt, willRetry) => {
+          const detail = describeFetchError(error);
+          if (willRetry) {
+            console.log(chalk.yellow(`   ⚠️  Page ${page} ${detail} — retrying (attempt ${attempt + 1})...`));
+          } else {
+            console.log(chalk.red(`   ⛔ Page ${page} ${detail} — giving up.`));
+          }
+        }
+      );
+      html = String(response.data);
+    } catch (error: any) {
+      return { entries, pagesFetched, stoppedReason: 'error', error: error.message };
+    }
+
+    const rows = parseReviewListPage(html);
+    if (rows.length === 0) {
+      return { entries, pagesFetched, stoppedReason: 'empty' };
+    }
+
+    for (const row of rows) {
+      if (!row.dateRead) continue;
+      if (seenIds.has(row.bookId)) continue;
+      seenIds.add(row.bookId);
+      entries.push(rowToEntry(row));
+    }
+
     if (page < maxPages) await delay();
   }
 

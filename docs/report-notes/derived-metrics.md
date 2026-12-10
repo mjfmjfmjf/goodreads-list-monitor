@@ -1,3 +1,3 @@
 ## How to read this report
 
-PLACEHOLDER — Write one or two paragraphs here explaining {{report}} for {{scope}}, including what the statistic means, which books are eligible, and how to interpret extreme values. This note appears on the derived-metric pages for each book scope.
+DRAFT NOTE: {{report}} for {{scope}} ranks books by a derived statistic, limited to books with enough ratings to make the value meaningful. Columns show rank, title, author, the statistic, and rating count, with an average rating added for distribution measures. Values reflect the latest cached rating distributions.

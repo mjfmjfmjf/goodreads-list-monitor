@@ -602,7 +602,9 @@ export async function runAuthorSitemapMonitor(
 
     for (let i = 0; i < selected.length; i++) {
       const shard = selected[i];
-      if (i > 0) await delay(1000, 2000);
+      // 25% shorter than the old 1000-2000 ms pause between sitemap shards.
+      // Author-page crawling keeps its own GR_AUTHOR_DELAY_MS pacing.
+      if (i > 0) await delay(750, 1500);
 
       const prior = getSitemapFile(shard.shardId);
       const conditionalSkip = prior?.status === 'done' && !force;

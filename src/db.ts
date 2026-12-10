@@ -444,7 +444,10 @@ const SCHEMA_INDEXES: Array<{ name: string; table: string; sql: string }> = [
   { name: 'idx_books_ratings', table: 'books', sql: 'CREATE INDEX IF NOT EXISTS idx_books_ratings ON books(ratings DESC)' },
   { name: 'idx_books_author', table: 'books', sql: 'CREATE INDEX IF NOT EXISTS idx_books_author ON books(author)' },
   { name: 'idx_books_first_seen', table: 'books', sql: 'CREATE INDEX IF NOT EXISTS idx_books_first_seen ON books(first_seen)' },
-  { name: 'idx_books_work_id', table: 'books', sql: 'CREATE INDEX IF NOT EXISTS idx_books_work_id ON books(work_id)' },
+  // Covers `WHERE work_id IS NOT NULL GROUP BY work_id` MIN(first_seen) for
+  // the "most recently discovered work_id" report, and also serves plain
+  // work_id lookups (strict superset of the old idx_books_work_id).
+  { name: 'idx_books_work_id_first_seen', table: 'books', sql: 'CREATE INDEX IF NOT EXISTS idx_books_work_id_first_seen ON books(work_id, first_seen)' },
   // `published` is REQUIRED for the scan to be covering: loadAuthorBookStats
   // aggregates MAX(ratings) + a year expression over `published` + COUNT in one
   // GROUP BY author_id. Without `published` in the index SQLite reads the
@@ -470,6 +473,8 @@ const SCHEMA_INDEXES: Array<{ name: string; table: string; sql: string }> = [
 const SCHEMA_DROP_INDEXES = [
   // Replaced by idx_books_author_pub (strict superset: same leading columns).
   'idx_books_author_id',
+  // Replaced by idx_books_work_id_first_seen (strict superset: adds first_seen).
+  'idx_books_work_id',
 ];
 
 function ensureIndexes(db: Database.Database): void {

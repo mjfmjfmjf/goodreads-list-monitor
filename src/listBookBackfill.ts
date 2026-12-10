@@ -1,3 +1,4 @@
+import v8 from 'node:v8';
 import chalk from 'chalk';
 import { getDb } from './db.ts';
 import { isThrottleError } from './listMetaBackfill.ts';
@@ -47,6 +48,8 @@ export interface ListBookBackfillResult {
 }
 
 const SOURCE = 'list_book_backfill';
+const MEMORY_LOG_EVERY = 25;
+const MIB = 1024 * 1024;
 const DEFAULT_FRESH_DAYS = 30;
 const DEFAULT_MAX_PAGES = 100; // Goodreads' reachable cap; the scraper enforces it too.
 const GONE_SKIP_DAYS = 30;
@@ -86,6 +89,72 @@ const errorMessage = (error: unknown): string | undefined => {
   if (error === undefined || error === null) return undefined;
   const message = error instanceof Error ? error.message : String(error);
   return message.slice(0, 500);
+};
+
+export interface BackfillMemorySnapshot {
+  completed: number;
+  total: number;
+  heapUsedBytes: number;
+  heapDeltaBytes: number;
+  heapLimitBytes: number;
+  rssBytes: number;
+  maxRssKb: number;
+  externalBytes: number;
+  arrayBuffersBytes: number;
+  mallocedBytes: number;
+  peakMallocBytes: number;
+  nativeContexts: number;
+  oldSpaceUsedBytes: number;
+  largeSpaceUsedBytes: number;
+  results: number;
+}
+
+const mib = (bytes: number): string => (bytes / MIB).toFixed(1);
+
+// Plain formatter so the numbers can be asserted without depending on the
+// process's current heap. external/arrayBuffers cover native zlib buffers that
+// the CompressionStream OOM stack pointed at but V8 heap alone does not show.
+export function formatBackfillMemoryLine(snapshot: BackfillMemorySnapshot): string {
+  const sign = snapshot.heapDeltaBytes >= 0 ? '+' : '-';
+  return [
+    `[mem ${snapshot.completed.toLocaleString()}/${snapshot.total.toLocaleString()}]`,
+    `heap=${mib(snapshot.heapUsedBytes)}MiB (${sign}${mib(Math.abs(snapshot.heapDeltaBytes))}MiB)`,
+    `limit=${mib(snapshot.heapLimitBytes)}MiB`,
+    `rss=${mib(snapshot.rssBytes)}MiB`,
+    `maxRSS=${mib(snapshot.maxRssKb * 1024)}MiB`,
+    `ext=${mib(snapshot.externalBytes)}MiB`,
+    `bufs=${mib(snapshot.arrayBuffersBytes)}MiB`,
+    `malloc=${mib(snapshot.mallocedBytes)}MiB`,
+    `peak=${mib(snapshot.peakMallocBytes)}MiB`,
+    `contexts=${snapshot.nativeContexts}`,
+    `old=${mib(snapshot.oldSpaceUsedBytes)}MiB`,
+    `large=${mib(snapshot.largeSpaceUsedBytes)}MiB`,
+    `results=${snapshot.results}`,
+  ].join(' ');
+}
+
+// Large-object churn scales with pages/books read, not with list count. GC on
+// pages primarily; the list cap is a backstop for short/error-only lists.
+const GC_EVERY_PAGES = 100;
+const GC_EVERY_LISTS = 25;
+
+const largeSpaceUsed = (): number =>
+  v8.getHeapSpaceStatistics()
+    .find((space) => space.space_name === 'large_object_space')?.space_used_size ?? 0;
+
+// --expose-gc is enabled only in this command's npm script. Without it this is
+// a no-op, so other callers of this module keep their normal V8 behavior.
+const forceGc = (reason: string): void => {
+  const gc = (globalThis as { gc?: () => void }).gc;
+  if (!gc) return;
+  const beforeHeap = process.memoryUsage().heapUsed;
+  const beforeLarge = largeSpaceUsed();
+  gc();
+  const afterHeap = process.memoryUsage().heapUsed;
+  const afterLarge = largeSpaceUsed();
+  console.log(chalk.gray(
+    `   [gc ${reason}] heap=${mib(beforeHeap)}MiB -> ${mib(afterHeap)}MiB large=${mib(beforeLarge)}MiB -> ${mib(afterLarge)}MiB`,
+  ));
 };
 
 const resultStatus = (result: ScrapeListBooksResult): number | undefined =>
@@ -281,6 +350,49 @@ export async function runListBookBackfill(
   let partial = 0;
   let failed = 0;
 
+  // Baseline plus a cheap checkpoint every 25 lists. The delta makes a slow
+  // leak obvious even before the heap approaches its ~4GB ceiling.
+  let previousHeapUsed = process.memoryUsage().heapUsed;
+  const logMemory = (completed: number): void => {
+    const memory = process.memoryUsage();
+    const heap = v8.getHeapStatistics();
+    const spaces = v8.getHeapSpaceStatistics();
+    const spaceUsed = (name: string): number =>
+      spaces.find((space) => space.space_name === name)?.space_used_size ?? 0;
+    const snapshot: BackfillMemorySnapshot = {
+      completed,
+      total: queue.length,
+      heapUsedBytes: memory.heapUsed,
+      heapDeltaBytes: memory.heapUsed - previousHeapUsed,
+      heapLimitBytes: heap.heap_size_limit,
+      rssBytes: memory.rss,
+      maxRssKb: process.resourceUsage().maxRSS,
+      externalBytes: memory.external,
+      arrayBuffersBytes: memory.arrayBuffers,
+      mallocedBytes: heap.malloced_memory,
+      peakMallocBytes: heap.peak_malloced_memory,
+      nativeContexts: heap.number_of_native_contexts,
+      oldSpaceUsedBytes: spaceUsed('old_space'),
+      largeSpaceUsedBytes: spaceUsed('large_object_space'),
+      results: results.length,
+    };
+    previousHeapUsed = memory.heapUsed;
+    console.log(chalk.gray(`   ${formatBackfillMemoryLine(snapshot)}`));
+  };
+  logMemory(0);
+
+  let pagesSinceGc = 0;
+  let listsSinceGc = 0;
+  const maybeGcAfterList = (pagesRead: number): void => {
+    pagesSinceGc += pagesRead;
+    listsSinceGc += 1;
+    if (pagesSinceGc >= GC_EVERY_PAGES || listsSinceGc >= GC_EVERY_LISTS) {
+      forceGc(`${listsSinceGc} list(s) / ${pagesSinceGc} page(s)`);
+      pagesSinceGc = 0;
+      listsSinceGc = 0;
+    }
+  };
+
   for (let i = 0; i < queue.length; i++) {
     const listId = queue[i];
     const started = Date.now();
@@ -324,6 +436,8 @@ export async function runListBookBackfill(
       console.log(
         `   ⏭  [${i + 1}/${queue.length}] ${listLabel(listId)} — ${chalk.red(errorMessage(error) ?? 'failed')}`,
       );
+      if ((i + 1) % MEMORY_LOG_EVERY === 0) logMemory(i + 1);
+      maybeGcAfterList(0);
       await pace(i);
       continue;
     }
@@ -360,9 +474,12 @@ export async function runListBookBackfill(
     console.log(
       `   [${i + 1}/${queue.length}] ${listLabel(listId, result.listName)} — ${outcomeLabel(outcome)} · ${result.pagesRead} page(s) · ${result.books.length} book(s) · ${fmtDuration(Date.now() - started)}`,
     );
+    if ((i + 1) % MEMORY_LOG_EVERY === 0) logMemory(i + 1);
+    maybeGcAfterList(result.pagesRead);
     await pace(i);
   }
 
+  if (queue.length % MEMORY_LOG_EVERY !== 0) logMemory(queue.length);
   console.log(chalk.cyan.bold('\n🏁 List book backfill complete'));
   console.log(
     chalk.gray(

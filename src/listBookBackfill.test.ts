@@ -16,6 +16,7 @@ vi.mock('./utils.ts', async () => {
 
 import { loadListCheck } from './listChecks.ts';
 import {
+  formatBackfillMemoryLine,
   runListBookBackfill,
   selectListBookBackfillCandidates,
   type ListBookBackfillOptions,
@@ -116,6 +117,66 @@ function listPageHtml(bookIds: string[], hasNext: boolean, extraPagination = '')
 describe('test DB isolation', () => {
   it('never opens the production database', () => {
     expect(path.resolve(DB_PATH)).not.toBe(path.join(process.cwd(), 'goodreads.db'));
+  });
+});
+
+describe('formatBackfillMemoryLine', () => {
+  const MIB = 1024 * 1024;
+
+  it('reports heap growth, native buffers, and the retained result count', () => {
+    const line = formatBackfillMemoryLine({
+      completed: 100,
+      total: 1000,
+      heapUsedBytes: 256 * MIB,
+      heapDeltaBytes: 16 * MIB,
+      heapLimitBytes: 512 * MIB,
+      rssBytes: 300 * MIB,
+      maxRssKb: 310 * 1024,
+      externalBytes: 8 * MIB,
+      arrayBuffersBytes: 4 * MIB,
+      mallocedBytes: 12 * MIB,
+      peakMallocBytes: 20 * MIB,
+      nativeContexts: 3,
+      oldSpaceUsedBytes: 180 * MIB,
+      largeSpaceUsedBytes: 40 * MIB,
+      results: 88,
+    });
+
+    expect(line).toContain('[mem 100/1,000]');
+    expect(line).toContain('heap=256.0MiB (+16.0MiB)');
+    expect(line).toContain('limit=512.0MiB');
+    expect(line).toContain('rss=300.0MiB');
+    expect(line).toContain('maxRSS=310.0MiB');
+    expect(line).toContain('ext=8.0MiB');
+    expect(line).toContain('bufs=4.0MiB');
+    expect(line).toContain('malloc=12.0MiB');
+    expect(line).toContain('peak=20.0MiB');
+    expect(line).toContain('contexts=3');
+    expect(line).toContain('old=180.0MiB');
+    expect(line).toContain('large=40.0MiB');
+    expect(line).toContain('results=88');
+  });
+
+  it('shows a negative heap delta', () => {
+    const line = formatBackfillMemoryLine({
+      completed: 200,
+      total: 1000,
+      heapUsedBytes: 240 * MIB,
+      heapDeltaBytes: -16 * MIB,
+      heapLimitBytes: 512 * MIB,
+      rssBytes: 300 * MIB,
+      maxRssKb: 310 * 1024,
+      externalBytes: 8 * MIB,
+      arrayBuffersBytes: 4 * MIB,
+      mallocedBytes: 12 * MIB,
+      peakMallocBytes: 20 * MIB,
+      nativeContexts: 3,
+      oldSpaceUsedBytes: 180 * MIB,
+      largeSpaceUsedBytes: 40 * MIB,
+      results: 88,
+    });
+
+    expect(line).toContain('heap=240.0MiB (-16.0MiB)');
   });
 });
 
@@ -230,6 +291,66 @@ describe('runListBookBackfill', () => {
     const tags = getDb().prepare('SELECT tag_name FROM list_tags WHERE list_id = ?').all('100') as Array<{ tag_name: string }>;
     expect(tags.map((tag) => tag.tag_name)).toEqual(['fiction']);
     expect(selectListBookBackfillCandidates()).toEqual([]);
+  });
+
+  it('logs fetch retries without changing the retry decision', async () => {
+    scrapeRow('100');
+    fetchWithRetryMock.mockImplementation(async (
+      _url: string,
+      _config: unknown,
+      _retries: unknown,
+      onFailure?: (error: unknown, attempt: number, willRetry: boolean) => void,
+    ) => {
+      // Simulate one retryable 202 that the real fetchWithRetry then recovered
+      // from; the mock returns the successful page immediately.
+      onFailure?.({ response: { status: 202 }, message: 'Received 202 (Accepted) interstitial' }, 0, true);
+      return { status: 200, data: listPageHtml(['11'], false) } as any;
+    });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let loggedLines: string[] = [];
+    try {
+      await runListBookBackfill({ wait: async () => {}, waitBetweenPages: async () => {} });
+      loggedLines = logSpy.mock.calls.map((call) => String(call[0]));
+    } finally {
+      logSpy.mockRestore();
+    }
+
+    const retryLine = loggedLines.find((line) => line.includes('↻ retry'));
+    expect(retryLine).toContain('list=100');
+    expect(retryLine).toContain('page=1');
+    expect(retryLine).toContain('http=202');
+    expect(retryLine).toContain('attempt=1');
+    expect(retryLine).toContain('willRetry=true');
+  });
+
+  it('forces a full GC after 100 pages even when that is one list', async () => {
+    scrapeRow('100');
+    const originalGc = (globalThis as any).gc;
+    const gc = vi.fn();
+    (globalThis as any).gc = gc;
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    let loggedLines: string[] = [];
+    try {
+      await runListBookBackfill({
+        scrapeList: async () => fakeResult({
+          books: [{ id: '1' } as any],
+          pagesRead: 100,
+          completionReason: 'user-cap',
+          reconcileEligible: false,
+        }),
+        wait: async () => {},
+        waitBetweenPages: async () => {},
+      });
+      loggedLines = logSpy.mock.calls.map((call) => String(call[0]));
+    } finally {
+      if (originalGc === undefined) delete (globalThis as any).gc;
+      else (globalThis as any).gc = originalGc;
+      logSpy.mockRestore();
+    }
+
+    expect(gc).toHaveBeenCalledTimes(1);
+    expect(loggedLines.some((line) => line.includes('[gc 1 list(s) / 100 page(s)]'))).toBe(true);
   });
 
   it('records a Goodreads 100-page cap as capped', async () => {

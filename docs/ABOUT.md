@@ -58,21 +58,21 @@ So I started the scrape back up. I started publishing on Reddit. And eventually 
 
 ## Keeping Goodreads Zeitgeist current as of November 2026
 
-I run a single-threaded scrape of the Goodreads author sitemap. At the current pace this will take 300+ days. If an `author_id` is new, I scrape the back catalog. If the author has been updated since I scraped it, and I haven't scraped it in 90 days, I read the author page for the most recent books.
+I run a single-threaded scrape of the Goodreads [author sitemap](https://www.goodreads.com/siteindex.author.xml). At the current pace this will take 300+ days. If an `author_id` is new, I scrape the back catalog. If the author has been updated since I scraped it, and I haven't scraped it in 90 days, I read the author page for the most recent books. The author sitemap updates once a week and isn't available until early morning on Monday UTC.
 
-I run a single-threaded scrape of the Goodreads list sitemap. At the current pace I can read the three files in less than a day. If a list is new, or it has been updated since I scraped it and I haven't scraped it in 90 days, I read the list page for new `author_id` and `book_id` values.
+I run a single-threaded scrape of the Goodreads [list sitemap](https://www.goodreads.com/siteindex.list.xml). At the current pace I can read the three files in less than a day. If a list is new, or it has been updated since I scraped it and I haven't scraped it in 90 days, I read the list page for new `author_id` and `book_id` values. However the list sitemap updates once a week and isn't available until early morning on Monday UTC. So the lists are as much as 10 days behind. You can check where that scrape is up to by looking at the [Latest Created Lists](https://philmcrew.com/goodreads_zeitgeist/lists/latest-created.html). 
 
 I run a Playwright scraper against giveaways every two weeks.
 
 I run a Playwright scraper at least once a month against the union of the top 2,000 works for `#ratings`, `#reviews`, `#currently reading`, `#to read`, and edition count. I will eventually do the same for re-scraping the top 2,000 authors by ratings, reviews, shelves, and catalog pages.
 
-I run a Playwright scraper nightly to try to get all the works over a certain `#ratings`, and all the `work_id` values over a certain `#ratings` — but this is still part of the initial gather.
+I run a Playwright scraper nightly to try to get all the works over a certain `#ratings`, and all the `work_id` values over a certain `#ratings` — but this is still part of the initial gather. As of 2026-12-07 book details cover all English Works with > 600 ratings.
 
 I run a list scrape of the [by-ratings-set tag](https://www.goodreads.com/list/tag/by-ratings-set) at least once a month.
 
 I run a scraper against the popular books pages on Goodreads at least once a month.
 
-While all these scrapers are running, the site is regenerated and uploaded every 4 hours.
+While all these scrapers are running, the site is regenerated and uploaded every 6 hours. If a page contains no changes, it will not be updated and the publish date should make that fairly clear. 
 
 ## Driving traffic to Goodreads Zeitgeist
 

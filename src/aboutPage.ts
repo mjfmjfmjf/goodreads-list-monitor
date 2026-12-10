@@ -26,7 +26,10 @@ function escapeHtml(text: string): string {
 }
 
 function safeLinkUrl(url: string): string {
-  return /^(https?:\/\/|\/|#)/i.test(url) ? url : '#';
+  if (/^(https?:\/\/|\/|#)/i.test(url)) return url;
+  // Local static pages linked from the checked-in markdown, e.g.
+  // [Life in Books](life-in-books.html).
+  return /^[A-Za-z0-9._-]+\.html(?:#[A-Za-z0-9._-]+)?$/i.test(url) ? url : '#';
 }
 
 export function renderInlineMarkdown(text: string): string {
@@ -36,8 +39,12 @@ export function renderInlineMarkdown(text: string): string {
   html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
   html = html.replace(
     /\[([^\]]+)\]\(([^)]+)\)/g,
-    (_match, label: string, url: string) =>
-      `<a href="${safeLinkUrl(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`,
+    (_match, label: string, url: string) => {
+      const targetAttrs = /^https?:\/\//i.test(url)
+        ? ' target="_blank" rel="noopener noreferrer"'
+        : '';
+      return `<a href="${safeLinkUrl(url)}"${targetAttrs}>${label}</a>`;
+    },
   );
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   return html;

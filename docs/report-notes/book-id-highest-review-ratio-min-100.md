@@ -1,3 +1,3 @@
 ## How to read this report
 
-PLACEHOLDER — Explain {{report}} for {{scope}}, including what the statistic means, which books are eligible, and how to interpret extreme values.
+DRAFT NOTE: {{report}} for {{scope}} ranks books by reviews divided by ratings times 100, a rough measure of how often readers write a review rather than only rate, requiring at least 100 ratings. Columns show rank, title, author, the ratio, review count, and rating count, and any heading re-sorts the table. Values reflect the latest cached review and rating totals and move as books are rescraped.

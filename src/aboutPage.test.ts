@@ -24,6 +24,11 @@ describe('about page', () => {
     expect(renderInlineMarkdown('[bad](javascript:alert(1))')).toContain('href="#"');
   });
 
+  it('renders local .html links without opening a new tab', () => {
+    expect(renderInlineMarkdown('[Life in Books](life-in-books.html)'))
+      .toBe('<a href="life-in-books.html">Life in Books</a>');
+  });
+
   it('renders headings, paragraphs, and lists', () => {
     const html = renderAboutMarkdown('## Title\n\nIntro **text**.\n\n- [One](https://one.example)\n- Two\n');
     expect(html).toContain('<h2>Title</h2>');

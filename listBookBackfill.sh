@@ -16,6 +16,10 @@
 # A throttle or sustained connectivity outage stops the run with progress saved.
 # Do not run this alongside other heavy crawlers (one WAL writer).
 #
+# The npm script enables --expose-gc so the walker can force a full collection
+# after every 100 pages (or 25 short/error-only lists), keeping V8 large-object
+# churn from accumulating across this very long queue.
+#
 # Usage:
 #   ./listBookBackfill.sh --dryRun                    # show the queue, read nothing
 #   ./listBookBackfill.sh --only-walked --limit 100   # rollout: walked lists first
@@ -27,6 +31,10 @@ if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
   sed -n '2,25p' "$0"
   exit 0
 fi
+# 2026/11/28: reduce both backfill pacing ranges by 25% (1000-2000ms ->
+# 750-1500ms). Still above delay()'s 0.1s floor, and explicit env values win.
+export GOODREADS_LIST_BOOK_BACKFILL_PAGE_DELAY_MS="${GOODREADS_LIST_BOOK_BACKFILL_PAGE_DELAY_MS:-750,1500}"
+export GOODREADS_LIST_BOOK_BACKFILL_DELAY_MS="${GOODREADS_LIST_BOOK_BACKFILL_DELAY_MS:-750,1500}"
 date
 echo starting listBookBackfill.sh
 npm run list-book-backfill -- "$@"

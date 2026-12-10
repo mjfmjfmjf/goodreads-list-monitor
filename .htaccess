@@ -1,0 +1,11 @@
+# Canonicalize Goodreads Zeitgeist to HTTPS on the non-www host.
+# Keep this file at the published site root (public_html/goodreads_zeitgeist/.htaccess).
+#
+# Verified all four URL variants with a temporary R=302 rule on 2026-11-27,
+# then switched to permanent R=301. 301 redirects are cached aggressively by
+# browsers, so the temporary test should always happen before this switch.
+
+RewriteEngine On
+RewriteCond %{HTTPS} !=on [OR]
+RewriteCond %{HTTP_HOST} !^philmcrew\.com$ [NC]
+RewriteRule ^ https://philmcrew.com%{REQUEST_URI} [R=301,L]

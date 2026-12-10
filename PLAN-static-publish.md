@@ -58,7 +58,7 @@ publish/
                    publishers-most-books, publishers-most-ratings
   titles/          first-char, last-char, first-word (see below)
   genres/          books-and-ratings, similarity-tags (see below)
-  year/            38 reports (2027..1990, see below)
+  year/            48 reports (2027..1980, see below)
   lists/           11 reports (see below), incl. histograms, recently-updated,
                     missing-from-sitemap, static-lists, and top-list-tags
   tags/            top-tags, books-on-tag-first-pages, coverage, 18 tag book reports (see below)
@@ -69,13 +69,76 @@ publish/
 - Left sidebar navigation; main content to the right.
 - Content `<h1>` title, with `Last generated: <UTC>` immediately below in
   smaller, muted text.
+- Every `<title>` ends with `— Goodreads Zeitgeist`. The home page uses a
+  separate head-title override, `Goodreads Zeitgeist — Site-Wide Goodreads
+  Statistics (<live book count> Books)`, while its H1 is `Goodreads Zeitgeist:
+  Site-Wide Goodreads Statistics`. Its intro is a two-to-three-sentence
+  natural-language summary using live nav counts for books, editions with a
+  work ID, works, authors, and list votes.
 - Self-contained CSS inlined for now (extract to `assets/style.css` later).
-- Nav sections: **Overall, Author, Book ID, Work ID, Works, Works (English),
-  Book Detail, Titles, Highest Rated by Year, Lists, Genres, Tags.**
+- Below the `Goodreads data` brand and above the first section, a compact
+  cache-size block: `book_id` (all editions), `has a work id` (editions with a
+  non-empty `work_id`, matching the ratings-histogram legend), `works`
+  (`is_work_rep` rows), `book details` (`book_page` rows),
+  `author_id` (`authors` rows), `list_id` (`list_meta` rows), `list tags`
+  (distinct `list_tags.tag_name`), `list votes` (active summed
+  `list_books.votes`), `genres` (`genres` rows), and `distinct tags`
+  (`COUNT(DISTINCT tag_books.tag_name)`). Counts use `M`/`K` suffixes
+  (`22.3M`, `489K`, `123K`); `genres` and `distinct tags` stay unabbreviated,
+  and values below 1,000 use plain thousands separators.
+- Nav sections: **Overall, Author, Works (English), Book Detail, Books — by
+  List, Titles, Highest Rated by Year, Top Rated by Year, Lists, Genres, Tags,
+  Tag Books — by Ratings, Tag Books — by Shelf Count**, then a horizontal
+  divider and **Book ID, Work ID, Works** at the bottom.
+- The two by-year sections render their years as wrapping inline links, so
+  several years share a line instead of one `<li>` per year.
+- The Author section uses three compact wrapping rows: `ratings reviews shelves
+  catalog histogram`, then `top avg rating 100k 10k 1k`, then `bottom avg
+  rating 10k 1k`. Full report titles are retained as hover titles; report
+  pages are unchanged.
+- The Lists section uses one compact wrapping row: `books voters likes earliest
+  latest histograms updated creators static list tags missing`. `Missing From
+  Sitemap` is shortened to `missing` in the nav, with the full label on hover.
+- Both Tag Books sections use the same wrapping inline-link style as the year
+  sections; their short tag labels stay visible.
 - Sections are collapsible (no-JS `<details><summary>`); only the section
   containing the active report starts open and the sidebar scrolls.
 - Sections with no reports yet render with a muted `soon` badge (no dead links).
 - Active report is highlighted in the nav.
+- At `max-width:720px`, the sidebar is static and full-width; nav sections gain
+  a separator, summaries get extra tap padding, and grouped/inline links get
+  larger gray tap targets with the active link still blue. Desktop CSS is
+  unchanged.
+- Works (English), Book ID, Work ID, and Works use seven labelled inline rows
+  each: `top by: ratings reviews currently reading to read editions`, then
+  `skewness: high/low 100k/10k`, `variance:`, `kurtosis:`, `review ratio: 1k 100`,
+  `avg rating: high 100k/10k/1k/100 and low 10k/1k/100`, and
+  `avg rating hist: 100k/10k/1k/100`. Labels take only their natural width so
+  links start immediately after the colon; compact labels carry full scoped
+  hover titles, e.g. `Works (English) — Highest Skewness (min 100k ratings)`.
+- Creator-only reports: `life-in-books.html`, `year-in-books-2026.html`, and
+  `unreviewed-most-lists-1000-plus-ratings.html` are generated after
+  `creator.html` and linked from a **More from the Creator** section checked
+  into `docs/CREATOR.md` at the bottom of that page. The links are ordinary
+  visible markdown links, not injected generated HTML. They are intentionally
+  absent from the sidebar and all other page bodies, but they do get canonical
+  URLs and sitemap entries. At publish time the text reports are captured with
+  terminal colors disabled and emitted as escaped `<pre class="text-report">`
+  blocks. The report for the current calendar year passes `live: true` to
+  `runYearInBooks`, so it starts from the cached CSV export and walks the live
+  review-list page until it catches up, merging reads/reviews changed since the
+  export. Earlier years stay cached-only. `runPublishSite` accepts an injected
+  year-report runner and reviewed-id set so unit tests verify these options
+  without contacting Goodreads. If `libraryExportCache.json` is absent, the
+  report pages are skipped; the checked-in links remain.
+- The personal unreviewed-books page is a filtered copy of the published
+  `books/most-lists-1000-plus-ratings.html`: load that report's existing 1,000
+  rows, remove every book whose id or normalized title/author matches an entry
+  with written review text in `libraryExportCache.json` (not a bare star rating
+  or read shelf entry), and keep the remaining rows in the original order with
+  the same sortable table and script. The title/author fallback is needed because
+  Goodreads uses different edition ids in the export and in Listopia. It does
+  not refill the ranking with books ranked 1,001+.
 
 ## Regeneration / atomicity
 
@@ -178,14 +241,24 @@ whole DB (not `--scope`). Nav order after Ratings histogram:
 
 ### Publication years (`summary-year`)
 
-HTML form of `./summaryYear.sh` (`runSummaryByYear` in `src/summary.ts`): one
-ascending row per publication year with the number of `books` rows whose
-`published` parses to that year, then the non-year buckets the command prints —
-`Unknown` (empty / `"Unknown"`) and every other unparseable `published` string
-as its own label — plus the total book count. Mirror the command exactly: no
-year filtering (including the Goodreads BCE-as-positive outliers) and no
-de-duplication by work. Implement as a streaming `iterateBooks()` pass that
-keeps only a `Map<year, count>` (O(1) memory); do not materialize the cache.
+HTML form of `./summaryYear.sh` (`runSummaryByYear` in `src/summary.ts`),
+extended with the same four scope columns used elsewhere in the sidebar:
+
+| column | meaning |
+| --- | --- |
+| book_id | every cached `books` row for that published bucket |
+| has a work id | `books` rows with a non-empty `work_id` |
+| works | distinct works (`books.is_work_rep = 1`) |
+| works (English) | deduplicated English works from `scanEnglishWorks` |
+
+Rows are ascending by the year parsed from `published` via `getYear`; `Unknown`
+(empty / `"Unknown"`) and every other unparseable `published` string get their
+own rows. There is no year filtering (including the Goodreads BCE-as-positive
+outliers) and no de-duplication for the first three columns. The book scopes are
+tallied during `scanBooks`, the English scope during `scanEnglishWorks`, and
+`loadPublicationYearSummary` merges them by raw `published` key with no extra
+full-table pass. Memory stays bounded by the number of distinct published
+strings/years; do not materialize the cache.
 
 ### Books added by day (last 1000 days; implemented)
 
@@ -397,7 +470,10 @@ Derived-stat top-N tables (no histogram), using the
   then the sort metric, then `# ratings`. Stat values use 4 decimals (average
   rating 2 decimals) and counts use thousands separators. The review-ratio
   table adds a `Reviews` column: `#`, Title, Author, [Work ID], Reviews /
-  Ratings (3 decimals), Reviews, # ratings.
+  Ratings (3 decimals), Reviews, # ratings. All three numeric columns are
+  client-side sortable: Reviews / Ratings (the ranked column, first and
+  bolded), Reviews, and # ratings, each toggling desc→asc→desc with book-ID
+  tie-breaking.
 - The skewness/variance/kurtosis tables (all 12, both directions) drop the
   Work ID column in every scope and add an `Avg rating` column (2 decimals,
   `—` when missing) from the same source edition: `#`, Title, Author, stat
@@ -502,8 +578,11 @@ normalization):
   editions, mirroring `publisherCatalog`'s `totalRatings`). Columns: `#`,
   Publisher, Total ratings, Books.
 
-Both exclude `is_bad` books and empty/NULL publishers. Ties: the other metric
-desc, then publisher name asc. Size is fixed at 1,000 per report (not
+Both exclude `is_bad` books and empty/NULL publishers. Both intros first state
+how many eligible books have publisher data and how many distinct publishers
+they span. Each page keeps an explicit metric-based meta description, so the
+shared count paragraph does not produce duplicate snippets. Ties: the other
+metric desc, then publisher name asc. Size is fixed at 1,000 per report (not
 `--limit`).
 
 ## Performance
@@ -581,15 +660,20 @@ Planned (needs decisions):
 
 ## Highest Rated by Year (implemented)
 
-- One report per publication year, **2027 back to 1990** (38 reports).
+- One report per publication year, **2027 back to 1980** (48 reports).
 - Each report ranks books by `books.avg_rating` (highest first), restricted to
   `books.ratings >= 1000`.
 - Ties on `avg_rating` break by **more ratings first** (then larger book id).
 - Rows with `is_bad = 1` are excluded.
 - Each year uses a **fixed 1000-row cap** (`YEAR_REPORT_LIMIT`), independent of
   the global `--limit`.
-- Columns: rank, title (Goodreads link), author, avg rating, `#ratings`,
-  published year.
+- Columns: rank, title (Goodreads link), author, avg rating, `# ratings`.
+  The avg rating and `# ratings` headings are click-to-sort; initial order is
+  avg rating descending.
+- Intro count line mirrors Top Rated by Year — `X works in YEAR out of Y
+  English-language works in scope` — and adds `Z works in YEAR have at least
+  1,000 ratings`. The scope counts come from the English-work scan; `Z` is the
+  deduped ≥1,000-ratings count from the book scan.
 - Each page links at the top to the year's Goodreads list tag
   (`https://www.goodreads.com/list/tag/<year>`), shelf tag
   (`https://www.goodreads.com/shelf/show/<year>`), and most-popular books
@@ -597,11 +681,11 @@ Planned (needs decisions):
 - Source: `books` (`published` for the year, `avg_rating`, `ratings`, `is_bad`).
   `published` is usually `Unknown` or a bare 4-digit year, sometimes
   `YYYY.MM.DD`; only the leading 4-digit year is used, and only years in
-  1990–2027 are kept.
-- The single book scan feeds both the ratings histograms and 38 per-year
+  1980–2027 are kept.
+- The single book scan feeds both the ratings histograms and 48 per-year
   min-heaps; titles/authors for the surviving rows are resolved in the same
   chunked metadata lookup as the ratings top-N.
-- This is the first section expected to hold many reports (38), so it is the
+- This is the first section expected to hold many reports (48), so it is the
   motivating case for the collapsible nav.
 
 ### Year-page de-duplication (implemented)
@@ -641,7 +725,7 @@ the only book table without the author link.
 
 ## Top Rated by Year (implemented)
 
-- One report per publication year, **2027 back to 1990** (38 reports), in a
+- One report per publication year, **2027 back to 1980** (48 reports), in a
   left-nav section directly after "Highest Rated by Year". Paths are
   `top-rated-year/<YYYY>.html`.
 - English-language works only: `book_page.language = 'English'`, one
@@ -654,9 +738,14 @@ the only book table without the author link.
   ratings.
 - Same table columns, top-1000 cap and Goodreads browse links as the
   highest-rated year pages; `renderTopRatedYearTable` shares the table body.
+  Its avg rating and `# ratings` headings are also click-to-sort, but the
+  initial order is ratings descending.
 - Built inside the existing `scanEnglishWorks` pass (`published` was added to
   the English-works SQL and `BookPageRow`), so there is no second scan of
-  `book_page`.
+  `book_page`. That pass also records the deduplicated candidate count per
+  year; each page intro starts with `N works in <year> out of X English-language
+  works in scope` (singular/plural as appropriate), where `X` is the full
+  `works-en` scope count.
 
 ## Lists (implemented)
 
@@ -715,7 +804,10 @@ trailing 30 days are published. Columns: `#`, `Last sitemap`, `Last verified`,
 the updated report, `num_changed = 0` rows are kept. Default order is
 `last_sitemap_date` descending (NULLs last), `list_id` ascending; `Last
 sitemap`, `Last verified`, `Changes`, `Books`, `Voters`, and `Likes` are
-client-side sortable. Blank `Last sitemap` means "never in any sitemap".
+client-side sortable. Blank `Last sitemap` means "never in any sitemap". The
+intro reports the overall count of verified missing lists separately from the
+capped publishable rows and the withheld flaky-list count, so a truncated table
+cannot hide the true gap size.
 
 `lists/histograms` puts five distributions on one page, each with a `Range /
 Lists / Share` table (largest bucket first) and a footer noting the observed
@@ -863,7 +955,9 @@ NULL, or simply sorted out by the tie-break/limit before changing the report.
 - Columns: `#`, Tag (link), Lists.
 - Tag link: `https://www.goodreads.com/list/tag/<tag>` (URL-encode the tag,
   e.g. `https://www.goodreads.com/list/tag/romance`).
-- Includes every tag (no `--exclude-walked` filter).
+- Includes every tag (no `--exclude-walked` filter). The intro states how many
+  distinct tags the local cache knows about (`COUNT(DISTINCT tag_name)`) and
+  how many of those the capped table shows.
 
 ## Tags
 
@@ -1008,10 +1102,41 @@ Every generated page carries an absolute self-referencing
 `https://philmcrew.com/goodreads_zeitgeist`). The home page canonical is the bare
 root (`/`); all other pages keep their `.html` filename. `runPublishSite()`
 collects the same URLs into `sitemap.xml`, which the HostPapa uploader sends with
-the rest of the generated directory. No `<lastmod>` is emitted because every
-page is rewritten on each publish; it would mark the whole site changed daily.
+the rest of the generated directory. Each entry also gets a `<lastmod>`: the
+publisher fingerprints the new HTML against the existing page after normalizing
+the `Last generated` stamp and Dataset `dateModified`, so unchanged pages keep
+their prior `<lastmod>` while changed or new pages use the publish time. This
+avoids claiming the whole site changed on every run while still giving crawlers
+a useful recrawl hint.
+When a page is unchanged the publisher leaves the existing file untouched
+instead of re-rendering it. That keeps the `Last generated` stamp truthful and
+preserves the file mtime, so the HostPapa uploader skips it. `sitemap.xml` is
+likewise only rewritten when its XML differs, and the final log line reports how
+many pages were skipped (`Published 0 pages … (340 unchanged)`). The skipped
+paths are also listed under an `Unchanged (N):` heading so a run answers "what
+changed?" without diffing the output directory.
+
+The sidebar cache-size counters are not embedded in page HTML. Each page renders
+empty `data-nav-stat` placeholders plus a `<script src="stats.js">`, and
+`stats.js` (one shared file, only rewritten when a counter changes) fills the
+values and unhides the block. This matters for the skip logic: when the counters
+were baked into every page, any crawler insert changed all ~339 pages and
+nothing was ever skipped. With the counters out of the HTML, a page whose own
+report content is unchanged stays byte-identical across publishes. The home page
+still server-renders its headline counts in the title and overview prose, so it
+is expected to rewrite when the totals change.
 This helps Google consolidate duplicate URLs and gives Search Console one
 complete discovery list; canonicals alone do not force indexing.
+
+The repo-owned `.htaccess` is copied into the generated output whenever its
+contents differ (a no-op copy would bump mtime and force a re-upload)
+and uploaded to `public_html/goodreads_zeitgeist/.htaccess`. It contains an
+Apache rule that redirects `http`, `www`, and `http + www` variants to
+`https://philmcrew.com` while preserving the request path. It was verified first with a
+temporary `R=302` rule and then switched to `R=301` on 2026-11-27; browsers
+cache permanent redirects aggressively, so that staging test matters. This is
+host-side Apache/cPanel configuration; the generated HTML cannot force a
+redirect by itself.
 
 Every page also gets a `<meta name="description">`. The default derives from the
 report's own first intro paragraph (HTML stripped, entities decoded, whitespace

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import chalk from 'chalk';
 import { iterateAuthors, loadShelfTagDirectory, streamRows, type ShelfTagDirectoryRow } from './storage.ts';
 import { getDb } from './db.ts';
@@ -10,6 +11,7 @@ import { extractFirstWord } from './titleFirstWordHistogram.ts';
 import { buildRatingBuckets, loadCoverageCounts, type CoverageCounts, type RatingBucket } from './summaryHistogram.ts';
 import { loadBooksAddedBuckets, type BooksAddedSummary } from './booksAddedHistogram.ts';
 import { loadAuthorArrivalBuckets, type AuthorArrivalSummary } from './authorArrivalHistogram.ts';
+import { computeAuthorIdYearBoundaries } from './authorIdYearBoundaries.ts';
 import { loadAuthorTopBookHistogram, type AuthorTopBookHistogramData } from './authorTopBookHistogram.ts';
 import { loadTagFirstPagePicks, TAG_FIRST_PAGE_LIMIT, type TagFirstPagePickRow } from './tagFirstPagePicks.ts';
 import {
@@ -21,13 +23,29 @@ import {
 import { rankPairings } from './genrePairings.ts';
 import {
   aggregateGenreStats,
+  aggregateGenreStatsByYear,
+  countEnglishWorksByYear,
   loadWorksWithGenres,
   sortGenreStats,
   type GenreSortField,
   type GenreStatRow,
+  type GenreYearRow,
 } from './genreStats.ts';
 import { loadAboutMarkdown, loadCreatorMarkdown, renderAboutPage } from './aboutPage.ts';
-import { renderReportNote } from './reportNotes.ts';
+import { renderReportNote, reportNoteDescription } from './reportNotes.ts';
+import {
+  CREATOR_REPORTS,
+  PERSONAL_UNREVIEWED_MOST_LISTS_REPORT,
+  YEAR_IN_BOOKS_YEAR,
+  creatorReportsAvailable,
+  filterUnreviewedBooks,
+  loadPersonalReviewFilter,
+  renderLifeInBooksReport,
+  renderPersonalListExclusionIntro,
+  renderYearInBooksReport,
+  type PersonalReviewFilter,
+  type YearInBooksRunner,
+} from './creatorReports.ts';
 
 // Static HTML publishing: render DB reports to a local directory of plain
 // files. See PLAN-static-publish.md for the full spec. Pages are built in
@@ -81,12 +99,61 @@ export const AUTHOR_TOP_BOOK_HISTOGRAM_REPORT = {
   navLabel: 'Top-Book Ratings Histogram',
 } as const;
 
+export const PUBLISH_SECTIONS = [
+  'meta',
+  'creator',
+  'authors',
+  'core-books',
+  'publishers',
+  'genres',
+  'lists',
+  'list-books',
+  'tags',
+  'coverage',
+  'added',
+] as const;
+
+export type PublishSection = (typeof PUBLISH_SECTIONS)[number];
+
+export function parsePublishSections(value: string | string[] | undefined): PublishSection[] {
+  if (value === undefined) return [];
+  const raw = Array.isArray(value) ? value : value.split(',');
+  const out: PublishSection[] = [];
+  for (const part of raw) {
+    const name = part.trim().toLowerCase();
+    if (!name) continue;
+    if (!(PUBLISH_SECTIONS as readonly string[]).includes(name)) {
+      throw new Error(`Unknown publish section "${part}". Valid sections: ${PUBLISH_SECTIONS.join(', ')}`);
+    }
+    out.push(name as PublishSection);
+  }
+  return [...new Set(out)];
+}
+
+export function resolvePublishSections(options: Pick<PublishOptions, 'only' | 'skip'>): Set<PublishSection> {
+  const only = parsePublishSections(options.only);
+  const skip = parsePublishSections(options.skip);
+  const enabled = new Set<PublishSection>(only.length > 0 ? only : PUBLISH_SECTIONS);
+  for (const name of skip) enabled.delete(name);
+  return enabled;
+}
+
 export interface PublishOptions {
   out?: string;
   limit?: string;
   // Absolute public URL of the published site root. Used for canonical tags and
   // sitemap.xml; may also be set via GOODREADS_SITE_BASE_URL.
   siteBaseUrl?: string;
+  // Comma-separated section names to generate. Default: all sections.
+  // Valid: meta,creator,authors,core-books,publishers,genres,lists,list-books,tags,coverage,added
+  only?: string | string[];
+  // Comma-separated section names to skip.
+  skip?: string | string[];
+  // Injectable in tests so publishing never needs a live Goodreads request.
+  yearInBooksRunner?: YearInBooksRunner;
+  // Injectable so the personal filtered report can be tested with a fixed set
+  // of reviewed book ids instead of the local library cache.
+  reviewedFilter?: PersonalReviewFilter;
 }
 
 export const DEFAULT_REPORT_LIMIT = 1_000;
@@ -115,11 +182,24 @@ export interface NavItem {
   id: string;
   label: string;
   href: string;
+  // Full label for compact links; shown on hover.
+  title?: string;
+}
+
+export interface NavGroup {
+  label?: string;
+  items: NavItem[];
 }
 
 export interface NavSection {
   label: string;
   items: NavItem[];
+  groups?: NavGroup[];
+  // Renders an <hr> before the section; used to park the broad identity
+  // scopes at the bottom of the sidebar.
+  dividerBefore?: boolean;
+  // Year sections render as wrapping inline links instead of a long <ul>.
+  compact?: boolean;
 }
 
 const AUTHOR_FIELDS: { field: AuthorReportField; label: string }[] = [
@@ -219,6 +299,7 @@ export type DerivedReportId =
   | 'highest-kurtosis-min-10k'
   | 'lowest-kurtosis-min-100k'
   | 'lowest-kurtosis-min-10k'
+  | 'highest-review-ratio-min-10k'
   | 'highest-review-ratio-min-1k'
   | 'highest-review-ratio-min-100'
   | 'highest-avg-rating-min-100k'
@@ -367,6 +448,16 @@ export const DERIVED_REPORTS: DerivedReport[] = [
     direction: 'asc',
   },
   {
+    id: 'highest-review-ratio-min-10k',
+    title: 'Highest Review Ratio (min 10k ratings)',
+    navLabel: 'Highest Review Ratio (min 10k)',
+    kind: 'review-ratio',
+    dataLabel: 'review ratio',
+    valueLabel: 'Reviews / Ratings',
+    minRatings: 10000,
+    direction: 'desc',
+  },
+  {
     id: 'highest-review-ratio-min-1k',
     title: 'Highest Review Ratio (min 1k ratings)',
     navLabel: 'Highest Review Ratio (min 1k)',
@@ -498,17 +589,55 @@ export const AVG_RATING_HISTOGRAM_REPORTS: AvgRatingHistogramReport[] = [
   },
 ];
 
+export const RECENTLY_DISCOVERED_REPORT_ID = 'recently-discovered';
+export const RECENTLY_DISCOVERED_REPORT_TITLE = 'Most Recently Discovered';
+export const RECENTLY_DISCOVERED_NAV_LABEL = 'Recently discovered';
+export const RECENTLY_DISCOVERED_LIMIT = 1000;
+export const RECENTLY_DISCOVERED_MIN_RATINGS = 100;
+
+export const RECENTLY_DISCOVERED_AUTHORS_LIMIT = 1000;
+export const RECENTLY_DISCOVERED_AUTHORS_MIN_RATINGS = 100;
+
+export interface RecentlyDiscoveredAuthorsReport {
+  id: string;
+  title: string;
+  navLabel: string;
+  minRatings: number;
+  maxRatings: number | null;
+}
+
+// The report is split by author size: the long tail (100–999 ratings) and the
+// popular authors (1,000+). One spec drives the nav links, page writes, and the
+// loader/renderer bounds so the two tiers cannot drift apart.
+export const RECENTLY_DISCOVERED_AUTHORS_REPORTS: readonly RecentlyDiscoveredAuthorsReport[] = [
+  {
+    id: 'author/recently-discovered-authors-100',
+    title: 'Most Recently Discovered Authors (100–999 Ratings)',
+    navLabel: '100',
+    minRatings: RECENTLY_DISCOVERED_AUTHORS_MIN_RATINGS,
+    maxRatings: 999,
+  },
+  {
+    id: 'author/recently-discovered-authors-1k',
+    title: 'Most Recently Discovered Authors (1,000+ Ratings)',
+    navLabel: '1k',
+    minRatings: 1000,
+    maxRatings: null,
+  },
+];
+
 export interface BookDetailReport {
   id: string;
   title: string;
   navLabel: string;
-  kind: 'language' | 'format' | 'page-count';
+  kind: 'language' | 'format' | 'page-count' | 'longest-works';
 }
 
 export const BOOK_DETAIL_REPORTS: BookDetailReport[] = [
   { id: 'book-detail/by-language', title: 'Book Detail — Books by Language', navLabel: 'Books by Language', kind: 'language' },
   { id: 'book-detail/by-format', title: 'Book Detail — Books by Format', navLabel: 'Books by Format', kind: 'format' },
   { id: 'book-detail/by-page-count', title: 'Book Detail — Books by Page Count', navLabel: 'Books by Page Count', kind: 'page-count' },
+  { id: 'book-detail/longest-works-by-page-count', title: 'Book Detail — Longest Works by Page Count', navLabel: 'Longest Works by Page Count', kind: 'longest-works' },
 ];
 
 // Publisher tables are fixed-size (not `--limit`) and reuse publisherCatalog's
@@ -551,7 +680,7 @@ export interface FieldCoverageRow {
 // a creator rollup.
 // ---------------------------------------------------------------------------
 
-export type ListSortField = 'numBooks' | 'numVoters' | 'numLikes' | 'createdAt';
+export type ListSortField = 'numBooks' | 'numVoters' | 'numLikes' | 'likesPerVoter' | 'createdAt';
 
 export interface ListReport {
   // Path id relative to the output root, e.g. 'lists/most-books'.
@@ -570,6 +699,7 @@ export const LIST_REPORTS: ListReport[] = [
   { id: 'lists/most-books', title: 'Lists — Most Books', navLabel: 'Most Books', sortBy: 'numBooks', direction: 'desc' },
   { id: 'lists/most-voters', title: 'Lists — Most Voters', navLabel: 'Most Voters', sortBy: 'numVoters', direction: 'desc' },
   { id: 'lists/most-likes', title: 'Lists — Most Likes', navLabel: 'Most Likes', sortBy: 'numLikes', direction: 'desc' },
+  { id: 'lists/likes-per-voter', title: 'Lists — Likes / Voters', navLabel: 'Likes / Voters', sortBy: 'likesPerVoter', direction: 'desc' },
   { id: 'lists/earliest-created', title: 'Lists — Earliest Created', navLabel: 'Earliest Created', sortBy: 'createdAt', direction: 'asc' },
   { id: 'lists/latest-created', title: 'Lists — Latest Created', navLabel: 'Latest Created', sortBy: 'createdAt', direction: 'desc' },
 ];
@@ -579,11 +709,14 @@ export const LIST_REPORTS: ListReport[] = [
 // independent of --limit, like the publisher/tag-book reports.
 // ---------------------------------------------------------------------------
 
-type BookListReportBaseKind = 'most-lists' | 'most-list-votes' | 'highest-list-score' | 'highest-vote-share' | 'votes-vs-ratings' | 'high-rank-on-popular-lists';
-type SplitBookListReportBaseKind = 'most-lists' | 'most-list-votes';
+type BookListReportBaseKind = 'most-lists' | 'most-list-votes' | 'highest-list-rating-ratio' | 'highest-list-score' | 'highest-vote-share' | 'votes-vs-ratings' | 'high-rank-on-popular-lists';
+type SplitBookListReportBaseKind = 'most-lists' | 'most-list-votes' | 'highest-list-rating-ratio';
 export type BookListReportKind =
   | BookListReportBaseKind
   | `${SplitBookListReportBaseKind}-under-1000-ratings`
+  | `${SplitBookListReportBaseKind}-1000-99999-ratings`
+  | `${SplitBookListReportBaseKind}-100000-plus-ratings`
+  // Old 1k+ URLs stay published for bookmarks with their original >=1000 scope.
   | `${SplitBookListReportBaseKind}-1000-plus-ratings`;
 
 export interface BookListReport {
@@ -595,6 +728,7 @@ export interface BookListReport {
 
 export const LIST_BOOK_REPORT_LIMIT = 1000;
 export const LIST_BOOK_RATING_SPLIT = 1000;
+export const LIST_BOOK_HIGH_RATING_SPLIT = 100_000;
 export const LIST_BOOK_MIN_VOTERS = 50;
 export const LIST_BOOK_MIN_VOTES = 1;
 // Popular = a large list with substantial voter turnout; high = top 1% of the
@@ -611,6 +745,7 @@ export const BOOK_LIST_SORT_ATTRIBUTES = {
   lists: 'lists',
   votes: 'votes',
   ratings: 'ratings',
+  listRatingRatio: 'list-rating-ratio',
   rank: 'rank',
   rankPct: 'rank-pct',
   ratio: 'ratio',
@@ -618,7 +753,7 @@ export const BOOK_LIST_SORT_ATTRIBUTES = {
   lastSeen: 'last-seen',
 };
 
-type RatingBucketKey = 'under' | 'plus';
+type RatingBucketKey = 'under' | 'mid' | 'plus' | 'legacy-plus';
 
 interface RatingBucketMeta {
   key: RatingBucketKey;
@@ -626,37 +761,69 @@ interface RatingBucketMeta {
   navLabel: string;
   titleSuffix: string;
   note: string;
+  ratioNote: string;
 }
 
 // NULL ratings are unknown, not "large": COALESCE puts them in the under bucket
-// so every book lands in exactly one of the two reports.
+// so every book lands in exactly one of the three canonical reports.
 const RATING_BUCKETS: readonly RatingBucketMeta[] = [
   {
     key: 'under',
     suffix: 'under-1000-ratings',
-    navLabel: 'Under 1k ratings',
+    navLabel: '<1k',
     titleSuffix: 'under 1,000 ratings',
     note: `Only books with fewer than ${formatCount(LIST_BOOK_RATING_SPLIT)} cached Goodreads ratings are included (books with no cached rating count are treated as 0).`,
+    ratioNote: `Only books with 1–${formatCount(LIST_BOOK_RATING_SPLIT - 1)} cached Goodreads ratings are included; books with a missing or zero rating count cannot have a ratio and are excluded.`,
+  },
+  {
+    key: 'mid',
+    suffix: '1000-99999-ratings',
+    navLabel: '1k-100k',
+    titleSuffix: '1,000–99,999 ratings',
+    note: `Only books with ${formatCount(LIST_BOOK_RATING_SPLIT)}–${formatCount(LIST_BOOK_HIGH_RATING_SPLIT - 1)} cached Goodreads ratings are included.`,
+    ratioNote: `Only books with ${formatCount(LIST_BOOK_RATING_SPLIT)}–${formatCount(LIST_BOOK_HIGH_RATING_SPLIT - 1)} cached Goodreads ratings are included.`,
   },
   {
     key: 'plus',
+    suffix: '100000-plus-ratings',
+    navLabel: '100k+',
+    titleSuffix: '100,000+ ratings',
+    note: `Only books with ${formatCount(LIST_BOOK_HIGH_RATING_SPLIT)} or more cached Goodreads ratings are included.`,
+    ratioNote: `Only books with ${formatCount(LIST_BOOK_HIGH_RATING_SPLIT)} or more cached Goodreads ratings are included.`,
+  },
+];
+
+// Published only for bookmarks/compat; not in the nav. Keeps the original
+// >=1000 meaning of the old URLs even though the nav now splits at 100k.
+const LEGACY_RATING_BUCKETS: readonly RatingBucketMeta[] = [
+  {
+    key: 'legacy-plus',
     suffix: '1000-plus-ratings',
     navLabel: '1k+ ratings',
     titleSuffix: '1,000+ ratings',
     note: `Only books with ${formatCount(LIST_BOOK_RATING_SPLIT)} or more cached Goodreads ratings are included.`,
+    ratioNote: `Only books with ${formatCount(LIST_BOOK_RATING_SPLIT)} or more cached Goodreads ratings are included.`,
   },
 ];
 
-const SPLIT_BASES: readonly { kind: SplitBookListReportBaseKind; title: string; navLabel: string }[] = [
-  { kind: 'most-lists', title: 'Books — Most Lists', navLabel: 'Most Lists' },
-  { kind: 'most-list-votes', title: 'Books — Most List Votes', navLabel: 'Most List Votes' },
+const ALL_RATING_BUCKETS: readonly RatingBucketMeta[] = [...RATING_BUCKETS, ...LEGACY_RATING_BUCKETS];
+
+const SPLIT_BASES: readonly {
+  kind: SplitBookListReportBaseKind;
+  title: string;
+  navLabel: string;
+  groupLabel: string;
+}[] = [
+  { kind: 'most-lists', title: 'Books — Most Lists', navLabel: 'Most Lists', groupLabel: 'Most Lists' },
+  { kind: 'most-list-votes', title: 'Books — Most List Votes', navLabel: 'Most List Votes', groupLabel: 'Most List Votes' },
+  { kind: 'highest-list-rating-ratio', title: 'Books — Highest List/Rating Ratio', navLabel: 'Highest List/Rating Ratio', groupLabel: 'Highest List/Rating' },
 ];
 
 function resolveBookListReportKind(kind: BookListReportKind): {
   base: BookListReportBaseKind;
   bucket: RatingBucketKey | null;
 } {
-  for (const bucket of RATING_BUCKETS) {
+  for (const bucket of ALL_RATING_BUCKETS) {
     const suffix = `-${bucket.suffix}`;
     if (!kind.endsWith(suffix)) continue;
     const base = kind.slice(0, -suffix.length) as BookListReportBaseKind;
@@ -666,14 +833,25 @@ function resolveBookListReportKind(kind: BookListReportKind): {
 }
 
 function ratingBucketSql(bucket: RatingBucketKey | null): string {
-  if (bucket === 'under') return `AND COALESCE(bk.ratings, 0) < ${LIST_BOOK_RATING_SPLIT}`;
-  if (bucket === 'plus') return `AND COALESCE(bk.ratings, 0) >= ${LIST_BOOK_RATING_SPLIT}`;
-  return '';
+  const ratings = 'COALESCE(bk.ratings, 0)';
+  switch (bucket) {
+    case 'under':
+      return `AND ${ratings} < ${LIST_BOOK_RATING_SPLIT}`;
+    case 'mid':
+      return `AND ${ratings} >= ${LIST_BOOK_RATING_SPLIT} AND ${ratings} < ${LIST_BOOK_HIGH_RATING_SPLIT}`;
+    case 'plus':
+      return `AND ${ratings} >= ${LIST_BOOK_HIGH_RATING_SPLIT}`;
+    case 'legacy-plus':
+      return `AND ${ratings} >= ${LIST_BOOK_RATING_SPLIT}`;
+    default:
+      return '';
+  }
 }
 
 const SORTABLE_BOOK_LIST_REPORTS: ReadonlySet<BookListReportBaseKind> = new Set([
   'most-lists',
   'most-list-votes',
+  'highest-list-rating-ratio',
   'votes-vs-ratings',
   'high-rank-on-popular-lists',
 ]);
@@ -685,7 +863,7 @@ const SPLIT_BOOK_LIST_REPORTS: BookListReport[] = SPLIT_BASES.flatMap((base) =>
   RATING_BUCKETS.map((bucket) => ({
     id: `books/${base.kind}-${bucket.suffix}`,
     title: `${base.title} (${bucket.titleSuffix})`,
-    navLabel: `${base.navLabel} (${bucket.navLabel})`,
+    navLabel: bucket.navLabel,
     kind: `${base.kind}-${bucket.suffix}` as BookListReportKind,
   })),
 );
@@ -698,11 +876,20 @@ export const BOOK_LIST_REPORTS: BookListReport[] = [
   { id: 'books/high-rank-on-popular-lists', title: 'Books — High Rank on Popular Lists', navLabel: 'Popular-List Top Ranks', kind: 'high-rank-on-popular-lists' },
 ];
 
-// The original combined URLs for the two split reports remain published for
-// existing bookmarks; highest-list-score is unchanged and stays in the nav.
+// The original combined URLs and the old 1k+ bucket URLs stay published for
+// bookmarks; the old bucket keeps its original >=1000 meaning. The unsplit
+// highest-list-score report is unchanged and stays in the nav.
 export const LEGACY_BOOK_LIST_REPORTS: BookListReport[] = [
   { id: 'books/most-lists', title: 'Books — Most Lists (all ratings)', navLabel: 'Most Lists', kind: 'most-lists' },
   { id: 'books/most-list-votes', title: 'Books — Most List Votes (all ratings)', navLabel: 'Most List Votes', kind: 'most-list-votes' },
+  ...SPLIT_BASES.flatMap((base) =>
+    LEGACY_RATING_BUCKETS.map((bucket) => ({
+      id: `books/${base.kind}-${bucket.suffix}`,
+      title: `${base.title} (${bucket.titleSuffix})`,
+      navLabel: bucket.navLabel,
+      kind: `${base.kind}-${bucket.suffix}` as BookListReportKind,
+    })),
+  ),
 ];
 
 export const ALL_BOOK_LIST_REPORTS: BookListReport[] = [
@@ -750,6 +937,14 @@ export const LIST_UPDATED_REPORT = {
 } as const;
 
 export const LIST_UPDATED_REPORT_LIMIT = 2_000;
+
+// Same source rows as the updated report, but ranked by number of observed
+// metadata changes first, then by recency.
+export const LIST_MOST_CHANGES_REPORT = {
+  id: 'lists/most-changes',
+  title: 'Lists — Most Changes',
+  navLabel: 'Most Changes',
+} as const;
 
 export interface ListUpdatedRow {
   listId: string;
@@ -811,16 +1006,55 @@ const LIST_SITEMAP_GAP_SORT_ATTRIBUTES = {
   numLikes: 'likes',
 } as const;
 
+export type ListCreatorSortField = 'lists' | 'books' | 'likes' | 'voters';
+
 export interface ListCreatorReport {
   id: string;
   title: string;
   navLabel: string;
+  sortBy: ListCreatorSortField;
 }
+
+export const LIST_CREATOR_BOOKS_REPORT: ListCreatorReport = {
+  id: 'lists/creators-most-books',
+  title: 'Lists — Creators with Most Books',
+  navLabel: 'Creators with Most Books',
+  sortBy: 'books',
+};
+
+export const LIST_CREATOR_LIKES_REPORT: ListCreatorReport = {
+  id: 'lists/creators-most-likes',
+  title: 'Lists — Creators with Most Likes',
+  navLabel: 'Creators with Most Likes',
+  sortBy: 'likes',
+};
 
 export const LIST_CREATOR_REPORT: ListCreatorReport = {
   id: 'lists/creators-most-lists',
   title: 'Lists — Creators with Most Lists',
   navLabel: 'Creators with Most Lists',
+  sortBy: 'lists',
+};
+
+export const LIST_CREATOR_VOTERS_REPORT: ListCreatorReport = {
+  id: 'lists/creators-most-voters',
+  title: 'Lists — Creators with Most Voters',
+  navLabel: 'Creators with Most Voters',
+  sortBy: 'voters',
+};
+
+export const LIST_CREATOR_REPORTS: ListCreatorReport[] = [
+  LIST_CREATOR_BOOKS_REPORT,
+  LIST_CREATOR_LIKES_REPORT,
+  LIST_CREATOR_REPORT,
+  LIST_CREATOR_VOTERS_REPORT,
+];
+
+export const LIST_CREATOR_RANKING_LABELS: Record<ListCreatorSortField, string> = {
+  books: 'total books across their lists',
+  likes: 'total likes across their lists',
+  lists: 'lists created',
+  voters: 'total votes across their lists',
 };
 
 export const GENRE_STATS_REPORT = {
@@ -831,6 +1065,18 @@ export const GENRE_STATS_REPORT = {
 
 export const GENRE_MIN_RATINGS = 1_000;
 export const GENRE_REPORT_LIMIT = 2_000;
+
+// One row per publication year, with the year's top genres by the same
+// position-weighted points as the all-years report. Only years with at least
+// this many deduped English works are included; the year range comes from the
+// data, not a hardcoded start/end.
+export const GENRE_BY_YEAR_REPORT = {
+  id: 'genres/by-year',
+  title: 'Genres — By Year',
+  navLabel: 'By Year',
+} as const;
+export const GENRE_BY_YEAR_MIN_WORKS = 1_000;
+export const GENRE_BY_YEAR_TOP_GENRES = 10;
 
 // HTML form of `./tagPairings.sh --byGenre`: genres (alphabetical) with the
 // similarity tags that roll into them, read from the committed xref.
@@ -897,7 +1143,7 @@ export interface YearReport {
   navLabel: string;
 }
 
-export const YEAR_REPORT_START = 1990;
+export const YEAR_REPORT_START = 1970;
 export const YEAR_REPORT_END = 2027;
 export const YEAR_REPORT_LIMIT = 1000;
 export const YEAR_MIN_RATINGS = 1000;
@@ -932,6 +1178,8 @@ export interface YearBook {
   avgRating: number;
   ratings: number;
   year: number;
+  // First genre from the books.genres JSON array; empty when none is recorded.
+  genre?: string;
 }
 
 // `books.published` is usually 'Unknown' or a 4-digit year, but some rows carry
@@ -1031,8 +1279,11 @@ export interface TagBookReport {
 // Canonical alphabetical tag list; shared by both ranking forms.
 export const TAG_BOOK_TAGS = [
   '2026',
+  'classics',
   'fantasy',
   'graphic-novels',
+  'history',
+  'horror',
   'manga',
   'mystery',
   'non-fiction',
@@ -1049,8 +1300,11 @@ const TAG_BOOK_RANKINGS: { ranking: TagBookRanking; pathSuffix: string; titleSuf
 // Friendly nav labels; also used in report titles.
 const TAG_BOOK_NAV_LABELS: Record<(typeof TAG_BOOK_TAGS)[number], string> = {
   '2026': '2026',
+  classics: 'Classics',
   fantasy: 'Fantasy',
   'graphic-novels': 'Graphic Novels',
+  history: 'History',
+  horror: 'Horror',
   manga: 'Manga',
   mystery: 'Mystery',
   'non-fiction': 'Non-Fiction',
@@ -1073,28 +1327,190 @@ export function tagBookReportsByRanking(ranking: TagBookRanking): TagBookReport[
   return TAG_BOOK_REPORTS.filter((report) => report.ranking === ranking);
 }
 
+const BOOK_METRIC_NAV_LABELS: Record<string, string> = {
+  ratings: 'ratings',
+  reviews: 'reviews',
+  'currently-reading': 'currently reading',
+  'to-read': 'to read',
+  'edition-count': 'editions',
+};
+
+function thresholdNavLabel(minRatings: number): string {
+  if (minRatings === 100000) return '100k';
+  if (minRatings === 10000) return '10k';
+  if (minRatings === 1000) return '1k';
+  if (minRatings === 100) return '100';
+  return String(minRatings);
+}
+
+function derivedDirectionNavLabel(report: DerivedReport): string {
+  return `${report.direction === 'desc' ? 'high' : 'low'} ${thresholdNavLabel(report.minRatings)}`;
+}
+
+// The four book scopes share the same 30 reports. Keep the flat `items` list
+// for active-section detection, but render them as labelled inline groups so
+// each section takes about eight rows instead of thirty.
+function bookScopeNavGroups(scope: BookScope, items: NavItem[]): NavGroup[] {
+  const compactItem = (suffix: string, label: string): NavItem => {
+    const found = items.find((candidate) => candidate.id === `${scope.id}/${suffix}`);
+    if (!found) throw new Error(`Unknown ${scope.label} nav item: ${suffix}`);
+    return { ...found, label, title: found.title ?? found.label };
+  };
+  const derivedItems = (
+    kind: DerivedReportKind,
+    labelFor: (report: DerivedReport) => string = derivedDirectionNavLabel,
+  ): NavItem[] =>
+    DERIVED_REPORTS.filter((report) => report.kind === kind).map((report) =>
+      compactItem(report.id, labelFor(report)),
+    );
+
+  return [
+    {
+      label: 'top by:',
+      items: BOOK_METRICS.map((metric) =>
+        compactItem(metric.id, BOOK_METRIC_NAV_LABELS[metric.id] ?? metric.id),
+      ),
+    },
+    { label: 'skewness:', items: derivedItems('skewness') },
+    { label: 'variance:', items: derivedItems('variance') },
+    { label: 'kurtosis:', items: derivedItems('kurtosis') },
+    {
+      label: 'review ratio:',
+      items: derivedItems('review-ratio', (report) => thresholdNavLabel(report.minRatings)),
+    },
+    { label: 'avg rating:', items: derivedItems('avg-rating') },
+    {
+      label: 'avg rating hist:',
+      items: AVG_RATING_HISTOGRAM_REPORTS.map((report) =>
+        compactItem(report.id, thresholdNavLabel(report.minRatings)),
+      ),
+    },
+    {
+      label: 'discovered:',
+      items: [compactItem(RECENTLY_DISCOVERED_REPORT_ID, 'recent 1000')],
+    },
+  ];
+}
+
 // Sections with no items render a muted "soon" badge instead of dead links.
 export function buildNav(): NavSection[] {
-  const bookSections: NavSection[] = BOOK_SCOPES.map((scope) => ({
-    label: scope.label,
-    items: [
+  const bookSections: NavSection[] = BOOK_SCOPES.map((scope) => {
+    const items: NavItem[] = [
       ...BOOK_METRICS.map((metric) => ({
         id: `${scope.id}/${metric.id}`,
         label: metric.navLabel,
         href: `${scope.id}/${metric.id}.html`,
+        title: `${scope.label} — ${metric.navLabel}`,
       })),
       ...DERIVED_REPORTS.map((report) => ({
         id: `${scope.id}/${report.id}`,
         label: report.navLabel,
         href: `${scope.id}/${report.id}.html`,
+        title: `${scope.label} — ${report.title}`,
       })),
       ...AVG_RATING_HISTOGRAM_REPORTS.map((report) => ({
         id: `${scope.id}/${report.id}`,
         label: report.navLabel,
         href: `${scope.id}/${report.id}.html`,
+        title: `${scope.label} — ${report.title}`,
       })),
-    ],
+      {
+        id: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}`,
+        label: RECENTLY_DISCOVERED_NAV_LABEL,
+        href: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}.html`,
+        title: `${scope.label} — ${RECENTLY_DISCOVERED_REPORT_TITLE}`,
+      },
+    ];
+    return { label: scope.label, items, groups: bookScopeNavGroups(scope, items) };
+  });
+  const bottomBookSections = bookSections.slice(0, 3).map((section, index) => ({
+    ...section,
+    dividerBefore: index === 0,
   }));
+  const remainingBookSections = bookSections.slice(3);
+  const bookListNavItems: NavItem[] = BOOK_LIST_REPORTS.map((report) => ({
+    id: report.id,
+    label: report.navLabel,
+    href: `${report.id}.html`,
+    title: report.title,
+  }));
+
+  const authorItems: NavItem[] = [
+    ...AUTHOR_REPORTS.map((report) => ({
+      id: report.id,
+      label: report.title,
+      href: `${report.id}.html`,
+    })),
+    {
+      id: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id,
+      label: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.navLabel,
+      href: `${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id}.html`,
+    },
+    ...RECENTLY_DISCOVERED_AUTHORS_REPORTS.map((report) => ({
+      id: report.id,
+      label: report.title,
+      href: `${report.id}.html`,
+    })),
+  ];
+  const authorNavItem = (id: string, label: string): NavItem => {
+    const item = authorItems.find((candidate) => candidate.id === id);
+    if (!item) throw new Error(`Unknown author nav item: ${id}`);
+    return { ...item, label, title: item.label };
+  };
+
+  const listItems: NavItem[] = [
+    ...LIST_REPORTS.map((report) => ({
+      id: report.id,
+      label: report.navLabel,
+      href: `${report.id}.html`,
+    })),
+    {
+      id: LIST_HISTOGRAMS_REPORT.id,
+      label: LIST_HISTOGRAMS_REPORT.navLabel,
+      href: `${LIST_HISTOGRAMS_REPORT.id}.html`,
+    },
+    {
+      id: LIST_UPDATED_REPORT.id,
+      label: LIST_UPDATED_REPORT.navLabel,
+      href: `${LIST_UPDATED_REPORT.id}.html`,
+    },
+    {
+      id: LIST_MOST_CHANGES_REPORT.id,
+      label: LIST_MOST_CHANGES_REPORT.navLabel,
+      href: `${LIST_MOST_CHANGES_REPORT.id}.html`,
+    },
+    {
+      id: LIST_SITEMAP_GAP_REPORT.id,
+      label: LIST_SITEMAP_GAP_REPORT.navLabel,
+      href: `${LIST_SITEMAP_GAP_REPORT.id}.html`,
+    },
+    {
+      id: STATIC_LISTS_REPORT.id,
+      label: STATIC_LISTS_REPORT.navLabel,
+      href: `${STATIC_LISTS_REPORT.id}.html`,
+    },
+    {
+      id: LIST_TAG_REPORT.id,
+      label: LIST_TAG_REPORT.navLabel,
+      href: `${LIST_TAG_REPORT.id}.html`,
+    },
+  ];
+  const listNavItem = (id: string, label: string): NavItem => {
+    const item = listItems.find((candidate) => candidate.id === id);
+    if (!item) throw new Error(`Unknown list nav item: ${id}`);
+    return { ...item, label, title: item.label };
+  };
+
+  const creatorItems: NavItem[] = LIST_CREATOR_REPORTS.map((report) => ({
+    id: report.id,
+    label: report.navLabel,
+    href: `${report.id}.html`,
+  }));
+  const creatorNavItem = (id: string, label: string): NavItem => {
+    const item = creatorItems.find((candidate) => candidate.id === id);
+    if (!item) throw new Error(`Unknown creator nav item: ${id}`);
+    return { ...item, label, title: item.label };
+  };
 
   return [
     {
@@ -1116,24 +1532,46 @@ export function buildNav(): NavSection[] {
         { id: 'overall/publication-years', label: 'Publication years', href: 'publication-years.html' },
         { id: 'overall/books-added', label: 'Books added', href: 'books-added.html' },
         { id: 'overall/authors-added', label: 'Authors added', href: 'authors-added.html' },
+        { id: 'overall/author-id-boundaries', label: 'Author ID boundaries', href: 'author-id-boundaries.html' },
       ],
     },
     {
       label: 'Author',
-      items: [
-        ...AUTHOR_REPORTS.map((report) => ({
-          id: report.id,
-          label: report.title,
-          href: `${report.id}.html`,
-        })),
+      items: authorItems,
+      groups: [
         {
-          id: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id,
-          label: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.navLabel,
-          href: `${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id}.html`,
+          items: [
+            authorNavItem('author/top-authors-by-ratings', 'ratings'),
+            authorNavItem('author/top-authors-by-reviews', 'reviews'),
+            authorNavItem('author/top-authors-by-shelves', 'shelves'),
+            authorNavItem('author/top-authors-by-catalog-pages', 'catalog'),
+            authorNavItem(AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id, 'histogram'),
+          ],
+        },
+        {
+          label: 'recently discovered',
+          items: RECENTLY_DISCOVERED_AUTHORS_REPORTS.map((report) =>
+            authorNavItem(report.id, report.navLabel),
+          ),
+        },
+        {
+          label: 'top avg rating',
+          items: [
+            authorNavItem('author/top-authors-by-avg-rating-min-100k', '100k'),
+            authorNavItem('author/top-authors-by-avg-rating-min-10k', '10k'),
+            authorNavItem('author/top-authors-by-avg-rating-min-1k', '1k'),
+          ],
+        },
+        {
+          label: 'bottom avg rating',
+          items: [
+            authorNavItem('author/bottom-authors-by-avg-rating-min-10k', '10k'),
+            authorNavItem('author/bottom-authors-by-avg-rating-min-1k', '1k'),
+          ],
         },
       ],
     },
-    ...bookSections,
+    ...remainingBookSections,
     {
       label: 'Book Detail',
       items: [
@@ -1151,11 +1589,19 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Books — by List',
-      items: BOOK_LIST_REPORTS.map((report) => ({
-        id: report.id,
-        label: report.navLabel,
-        href: `${report.id}.html`,
-      })),
+      items: bookListNavItems,
+      groups: [
+        ...SPLIT_BASES.map((base) => ({
+          label: `${base.groupLabel}:`,
+          items: bookListNavItems.filter((item) => item.id.startsWith(`books/${base.kind}-`)),
+        })),
+        {
+          label: 'other:',
+          items: bookListNavItems.filter(
+            (item) => !SPLIT_BOOK_LIST_REPORTS.some((report) => report.id === item.id),
+          ),
+        },
+      ],
     },
     {
       label: 'Titles',
@@ -1167,6 +1613,7 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Highest Rated by Year',
+      compact: true,
       items: YEAR_REPORTS.map((report) => ({
         id: report.id,
         label: report.navLabel,
@@ -1175,6 +1622,7 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Top Rated by Year',
+      compact: true,
       items: TOP_RATED_YEAR_REPORTS.map((report) => ({
         id: report.id,
         label: report.navLabel,
@@ -1183,41 +1631,32 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Lists',
-      items: [
-        ...LIST_REPORTS.map((report) => ({
-          id: report.id,
-          label: report.navLabel,
-          href: `${report.id}.html`,
-        })),
+      items: [...listItems, ...creatorItems],
+      groups: [
         {
-          id: LIST_HISTOGRAMS_REPORT.id,
-          label: LIST_HISTOGRAMS_REPORT.navLabel,
-          href: `${LIST_HISTOGRAMS_REPORT.id}.html`,
+          items: [
+            listNavItem('lists/most-books', 'books'),
+            listNavItem('lists/most-voters', 'voters'),
+            listNavItem('lists/most-likes', 'likes'),
+            listNavItem('lists/likes-per-voter', 'likes/voter'),
+            listNavItem('lists/earliest-created', 'earliest'),
+            listNavItem('lists/latest-created', 'latest'),
+            listNavItem(LIST_HISTOGRAMS_REPORT.id, 'histograms'),
+            listNavItem(LIST_UPDATED_REPORT.id, 'updated'),
+            listNavItem(LIST_MOST_CHANGES_REPORT.id, 'changes'),
+            listNavItem(STATIC_LISTS_REPORT.id, 'static'),
+            listNavItem(LIST_TAG_REPORT.id, 'list tags'),
+            listNavItem(LIST_SITEMAP_GAP_REPORT.id, 'missing'),
+          ],
         },
         {
-          id: LIST_UPDATED_REPORT.id,
-          label: LIST_UPDATED_REPORT.navLabel,
-          href: `${LIST_UPDATED_REPORT.id}.html`,
-        },
-        {
-          id: LIST_SITEMAP_GAP_REPORT.id,
-          label: LIST_SITEMAP_GAP_REPORT.navLabel,
-          href: `${LIST_SITEMAP_GAP_REPORT.id}.html`,
-        },
-        {
-          id: STATIC_LISTS_REPORT.id,
-          label: STATIC_LISTS_REPORT.navLabel,
-          href: `${STATIC_LISTS_REPORT.id}.html`,
-        },
-        {
-          id: LIST_CREATOR_REPORT.id,
-          label: LIST_CREATOR_REPORT.navLabel,
-          href: `${LIST_CREATOR_REPORT.id}.html`,
-        },
-        {
-          id: LIST_TAG_REPORT.id,
-          label: LIST_TAG_REPORT.navLabel,
-          href: `${LIST_TAG_REPORT.id}.html`,
+          label: 'creator:',
+          items: [
+            creatorNavItem(LIST_CREATOR_BOOKS_REPORT.id, 'books'),
+            creatorNavItem(LIST_CREATOR_LIKES_REPORT.id, 'likes'),
+            creatorNavItem(LIST_CREATOR_REPORT.id, 'lists'),
+            creatorNavItem(LIST_CREATOR_VOTERS_REPORT.id, 'voters'),
+          ],
         },
       ],
     },
@@ -1228,6 +1667,11 @@ export function buildNav(): NavSection[] {
           id: GENRE_STATS_REPORT.id,
           label: GENRE_STATS_REPORT.navLabel,
           href: `${GENRE_STATS_REPORT.id}.html`,
+        },
+        {
+          id: GENRE_BY_YEAR_REPORT.id,
+          label: GENRE_BY_YEAR_REPORT.navLabel,
+          href: `${GENRE_BY_YEAR_REPORT.id}.html`,
         },
         {
           id: GENRE_SIMILARITY_TAGS_REPORT.id,
@@ -1258,6 +1702,7 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Tag Books — by Ratings',
+      compact: true,
       items: tagBookReportsByRanking('ratings').map((report) => ({
         id: report.id,
         label: report.navLabel,
@@ -1266,12 +1711,14 @@ export function buildNav(): NavSection[] {
     },
     {
       label: 'Tag Books — by Shelf Count',
+      compact: true,
       items: tagBookReportsByRanking('tagCount').map((report) => ({
         id: report.id,
         label: report.navLabel,
         href: `${report.id}.html`,
       })),
     },
+    ...bottomBookSections,
   ];
 }
 
@@ -1298,9 +1745,54 @@ export function canonicalUrlForFile(file: string, outDir: string, siteBaseUrl: s
   return `${resolveSiteBaseUrl(siteBaseUrl)}/${relative}`;
 }
 
-export function renderSitemap(urls: readonly string[]): string {
-  const entries = urls.map((url) => `  <url><loc>${escapeHtml(url)}</loc></url>`).join('\n');
-  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries}\n</urlset>\n`;
+export interface SitemapEntry {
+  url: string;
+  lastmod?: string;
+}
+
+function sitemapEntry(entry: string | SitemapEntry): string {
+  const url = typeof entry === 'string' ? entry : entry.url;
+  const lastmod = typeof entry === 'string' ? undefined : entry.lastmod;
+  const lastmodTag = lastmod ? `<lastmod>${escapeHtml(lastmod)}</lastmod>` : '';
+  return `  <url><loc>${escapeHtml(url)}</loc>${lastmodTag}</url>`;
+}
+
+export function renderSitemap(entries: readonly (string | SitemapEntry)[]): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.map(sitemapEntry).join('\n')}\n</urlset>\n`;
+}
+
+// Every page carries a `Last generated` stamp and report pages also carry a
+// JSON-LD dateModified. Both change on every publish, so ignore them when
+// deciding whether a page's substantive content changed.
+const GENERATED_STAMP_PATTERN = /(<p class="generated">Last generated: )[^<]*(<\/p>)/;
+const DATE_MODIFIED_PATTERN = /("dateModified":\s*")[^"]*(")/;
+
+export function pageContentSignature(html: string): string {
+  return html
+    .replace(GENERATED_STAMP_PATTERN, '$1<generated>$2')
+    .replace(DATE_MODIFIED_PATTERN, '$1<generated>$2');
+}
+
+// Keep the previous lastmod when a page's content is unchanged, so sitemap.xml
+// only advertises real updates. Return null when the page changed or its
+// previous timestamp cannot be recovered.
+export function unchangedPageLastmod(existingHtml: string, nextHtml: string): string | null {
+  if (pageContentSignature(existingHtml) !== pageContentSignature(nextHtml)) return null;
+  const dataset = existingHtml.match(/"dateModified":\s*"([^"]+)"/);
+  if (dataset) return dataset[1];
+  const stamp = existingHtml.match(/<p class="generated">Last generated: ([^<]+)<\/p>/);
+  if (!stamp) return null;
+  const parsed = new Date(stamp[1]);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+// `Last generated` only has second precision, so normalise sitemap lastmod to
+// the same granularity; otherwise a stamp-only page would flip from .528Z to
+// .000Z on the next unchanged publish.
+function secondPrecision(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return `${date.toISOString().slice(0, 19)}.000Z`;
 }
 
 export const DESCRIPTION_MAX_LENGTH = 180;
@@ -1456,6 +1948,25 @@ const LIST_DATASET_VARIABLES: DatasetVariable[] = [
   { name: 'List last updated date' },
 ];
 
+const LIST_CREATOR_DATASET_VARIABLES: Record<ListCreatorSortField, DatasetVariable[]> = {
+  books: [
+    { name: 'Creator total list books', unitText: 'count' },
+    { name: 'Creator list count', unitText: 'count' },
+  ],
+  likes: [
+    { name: 'Creator total list likes', unitText: 'count' },
+    { name: 'Creator list count', unitText: 'count' },
+  ],
+  lists: [
+    { name: 'Creator list count', unitText: 'count' },
+    { name: 'Creator total list voters', unitText: 'count' },
+  ],
+  voters: [
+    { name: 'Creator total list voters', unitText: 'count' },
+    { name: 'Creator list count', unitText: 'count' },
+  ],
+};
+
 const BOOK_LIST_DATASET_VARIABLES: DatasetVariable[] = [
   { name: 'Book total ratings', unitText: 'count' },
   { name: 'Tracked Goodreads list count', unitText: 'count' },
@@ -1495,7 +2006,14 @@ export function datasetVariablesFor(activeId: string | null): DatasetVariable[] 
 
   if (id === 'book-detail/by-language') return [{ name: 'Edition language' }, { name: 'Book count', unitText: 'count' }];
   if (id === 'book-detail/by-format') return [{ name: 'Edition format' }, { name: 'Book count', unitText: 'count' }];
-  if (id === 'book-detail/by-page-count') return [{ name: 'Page count', unitText: 'pages' }, { name: 'Book count', unitText: 'count' }];
+  if (id === 'book-detail/by-page-count') return [{ name: 'Page count', unitText: 'pages' }, { name: 'Work count', unitText: 'count' }];
+  if (id === 'book-detail/longest-works-by-page-count') {
+    return [
+      { name: 'Page count', unitText: 'pages' },
+      { name: 'Goodreads total ratings', unitText: 'count' },
+      { name: 'Average rating', unitText: 'stars' },
+    ];
+  }
   if (id.startsWith('book-detail/publishers')) {
     return [{ name: 'Publisher book count', unitText: 'count' }, { name: 'Publisher total ratings', unitText: 'count' }];
   }
@@ -1507,9 +2025,8 @@ export function datasetVariablesFor(activeId: string | null): DatasetVariable[] 
     if (id === LIST_UPDATED_REPORT.id) {
       return [{ name: 'List last updated date' }, { name: 'List voter count', unitText: 'count' }];
     }
-    if (id === LIST_CREATOR_REPORT.id) {
-      return [{ name: 'Creator list count', unitText: 'count' }, { name: 'Creator total list voters', unitText: 'count' }];
-    }
+    const creatorReport = LIST_CREATOR_REPORTS.find((report) => report.id === id);
+    if (creatorReport) return LIST_CREATOR_DATASET_VARIABLES[creatorReport.sortBy];
     if (id === LIST_HISTOGRAMS_REPORT.id) {
       return [{ name: 'List book count', unitText: 'count' }, { name: 'List voter count', unitText: 'count' }];
     }
@@ -1539,6 +2056,12 @@ export function datasetVariablesFor(activeId: string | null): DatasetVariable[] 
   if (id === 'overall/publication-years') return [{ name: 'Publication year', unitText: 'year' }, { name: 'Book count', unitText: 'count' }];
   if (id === 'overall/books-added') return [{ name: 'Books first seen', unitText: 'count' }];
   if (id === 'overall/authors-added') return [{ name: 'Authors first seen', unitText: 'count' }];
+  if (id === 'overall/author-id-boundaries') return [
+    { name: 'Author ID', unitText: 'count' },
+    { name: 'Possible IDs in period', unitText: 'count' },
+    { name: 'Authors in DB in period', unitText: 'count' },
+    { name: 'Readable (non-broken) authors in period', unitText: 'count' },
+  ];
 
   if (id.includes('avg-ratings-histogram')) {
     return [{ name: 'Average rating', unitText: 'stars' }, { name: 'Book count', unitText: 'count' }];
@@ -1606,7 +2129,7 @@ export function renderDatasetJsonLd(options: DatasetJsonLdOptions): string {
     license: DATASET_LICENSE,
     ...(options.isRoot
       ? {}
-      : { isPartOf: { '@type': 'Dataset', name: 'Goodreads Zeitgeist', url: rootUrl } }),
+      : { isPartOf: { '@type': 'Dataset', '@id': `${rootUrl}#dataset`, name: 'Goodreads Zeitgeist', url: rootUrl } }),
     variableMeasured: options.variables.map((variable) => ({ '@type': 'PropertyValue', ...variable })),
   };
   // JSON.stringify does not escape '<', so a title containing '</script>' could
@@ -1623,6 +2146,15 @@ function renderAuthorLink(author: string, authorId: string): string {
   if (!authorId) return escapeHtml(author || '—');
   const href = `https://www.goodreads.com/author/show/${encodeURIComponent(authorId)}`;
   return `<a href="${href}" target="_blank" rel="noopener noreferrer">${escapeHtml(author || authorId)}</a>`;
+}
+
+// Genre labels link the same way the genres/books-and-ratings report links its
+// rows (Goodreads genre slug from the label, spaces → dashes).
+function renderGenreLink(genre: string | undefined): string {
+  if (!genre) return '';
+  const slug = genre.toLowerCase().trim().replace(/\s+/g, '-');
+  const href = `https://www.goodreads.com/genres/${encodeURIComponent(slug)}`;
+  return `<a href="${href}" target="_blank" rel="noopener noreferrer">${escapeHtml(genre)}</a>`;
 }
 
 export function formatGeneratedAt(iso: string): string {
@@ -1654,9 +2186,121 @@ export function authorFieldValue(author: SelectedAuthor, field: AuthorReportFiel
   }
 }
 
+export interface NavStat {
+  label: string;
+  value: string;
+}
+
+function compactCount(value: number, suffix: 'M' | 'K'): string {
+  const scaled = value / (suffix === 'M' ? 1_000_000 : 1_000);
+  const text =
+    suffix === 'M'
+      ? scaled.toFixed(1)
+      : scaled >= 100
+        ? String(Math.round(scaled))
+        : scaled.toFixed(1).replace(/\.0$/, '');
+  return `${text}${suffix}`;
+}
+
+export function formatCompactCount(value: number): string {
+  if (value >= 1_000_000) return compactCount(value, 'M');
+  if (value >= 1_000) return compactCount(value, 'K');
+  return formatCount(value);
+}
+
+export function navStatValue(stats: readonly NavStat[], label: string): string {
+  return stats.find((stat) => stat.label === label)?.value ?? '';
+}
+
+// Scale labels for the sidebar. These follow the same identities the nav
+// sections report: book_id = all editions, has a work id = editions with a
+// non-empty work_id, works = representative editions, author_id = author cache rows, list_id =
+// list metadata rows, list votes = active per-book list votes, distinct tags =
+// distinct tag_books.tag_name values.
+export function collectNavStats(): NavStat[] {
+  const db = getDb();
+  const count = (sql: string): number => {
+    const row = db.prepare(sql).get() as { c: number | null };
+    return Number(row.c ?? 0);
+  };
+  const values = {
+    bookIds: count('SELECT COUNT(*) AS c FROM books'),
+    workIdRows: count("SELECT COUNT(*) AS c FROM books WHERE work_id IS NOT NULL AND work_id != ''"),
+    works: count('SELECT COUNT(*) AS c FROM books WHERE is_work_rep = 1'),
+    bookDetails: count('SELECT COUNT(*) AS c FROM book_page'),
+    authors: count('SELECT COUNT(*) AS c FROM authors'),
+    lists: count('SELECT COUNT(*) AS c FROM list_meta'),
+    listTags: count('SELECT COUNT(DISTINCT tag_name) AS c FROM list_tags'),
+    listVotes: count(
+      'SELECT COALESCE(SUM(votes), 0) AS c FROM list_books WHERE gone_at IS NULL AND votes IS NOT NULL',
+    ),
+    genres: count('SELECT COUNT(*) AS c FROM genres'),
+    distinctTags: count('SELECT COUNT(DISTINCT tag_name) AS c FROM tag_books'),
+  };
+  return [
+    { label: 'book_id', value: formatCompactCount(values.bookIds) },
+    { label: 'has a work id', value: formatCompactCount(values.workIdRows) },
+    { label: 'works', value: formatCompactCount(values.works) },
+    { label: 'book details', value: formatCompactCount(values.bookDetails) },
+    { label: 'author_id', value: formatCompactCount(values.authors) },
+    { label: 'list_id', value: formatCompactCount(values.lists) },
+    { label: 'list tags', value: formatCompactCount(values.listTags) },
+    { label: 'list votes', value: formatCompactCount(values.listVotes) },
+    { label: 'genres', value: formatCount(values.genres) },
+    { label: 'distinct tags', value: formatCount(values.distinctTags) },
+  ];
+}
+
+// Sidebar counters are rendered as empty placeholders and filled by the shared
+// stats.js file at runtime. Keeping the values out of each page's HTML is what
+// lets unchanged pages stay byte-identical (and be skipped) between publishes;
+// only the counter values change, and they live in one cacheable file.
+export const NAV_STAT_LABELS = [
+  'book_id',
+  'has a work id',
+  'works',
+  'book details',
+  'author_id',
+  'list_id',
+  'list tags',
+  'list votes',
+  'genres',
+  'distinct tags',
+] as const;
+
+export function renderNavStatsScript(stats: readonly NavStat[]): string {
+  const values: Record<string, string> = {};
+  for (const stat of stats) values[stat.label] = stat.value;
+  return (
+    '(function () {\n' +
+    `  var stats = ${JSON.stringify(values)};\n` +
+    "  var nodes = document.querySelectorAll('[data-nav-stat]');\n" +
+    '  for (var i = 0; i < nodes.length; i++) {\n' +
+    "    var value = stats[nodes[i].getAttribute('data-nav-stat')];\n" +
+    '    if (value) nodes[i].textContent = value;\n' +
+    '  }\n' +
+    "  var blocks = document.querySelectorAll('[data-nav-stats]');\n" +
+    '  for (var j = 0; j < blocks.length; j++) blocks[j].hidden = false;\n' +
+    '})();\n'
+  );
+}
+
 export function renderNav(nav: NavSection[], activeId: string | null, rootPrefix = ''): string {
   const parts = ['<nav class="sidebar">', '<div class="brand">Goodreads data</div>'];
+  parts.push('<div class="nav-stats" data-nav-stats aria-label="Local cache sizes" hidden>');
+  for (const label of NAV_STAT_LABELS) {
+    parts.push(
+      `<div class="nav-stat"><span class="nav-stat-value" data-nav-stat="${escapeHtml(label)}"></span> <span class="nav-stat-label">${escapeHtml(label)}</span></div>`,
+    );
+  }
+  parts.push('</div>');
+  const renderLink = (item: NavItem): string => {
+    const active = item.id === activeId ? ' class="active"' : '';
+    const title = item.title ? ` title="${escapeHtml(item.title)}"` : '';
+    return `<a${active}${title} href="${rootPrefix}${item.href}">${escapeHtml(item.label)}</a>`;
+  };
   for (const section of nav) {
+    if (section.dividerBefore) parts.push('<hr class="nav-divider">');
     // Empty sections have nothing to expand, so they stay a plain heading.
     if (section.items.length === 0) {
       parts.push('<div class="nav-section">');
@@ -1670,12 +2314,24 @@ export function renderNav(nav: NavSection[], activeId: string | null, rootPrefix
     const hasActive = activeId !== null && section.items.some((item) => item.id === activeId);
     parts.push(`<details class="nav-section"${hasActive ? ' open' : ''}>`);
     parts.push(`<summary class="nav-heading">${escapeHtml(section.label)}</summary>`);
-    parts.push('<ul>');
-    for (const item of section.items) {
-      const active = item.id === activeId ? ' class="active"' : '';
-      parts.push(`<li><a${active} href="${rootPrefix}${item.href}">${escapeHtml(item.label)}</a></li>`);
+    if (section.groups) {
+      parts.push('<div class="nav-groups">');
+      for (const group of section.groups) {
+        parts.push('<div class="nav-group">');
+        if (group.label) parts.push(`<span class="nav-group-label">${escapeHtml(group.label)}</span>`);
+        for (const item of group.items) parts.push(renderLink(item));
+        parts.push('</div>');
+      }
+      parts.push('</div>');
+    } else if (section.compact) {
+      parts.push('<div class="nav-inline">');
+      for (const item of section.items) parts.push(renderLink(item));
+      parts.push('</div>');
+    } else {
+      parts.push('<ul>');
+      for (const item of section.items) parts.push(`<li>${renderLink(item)}</li>`);
+      parts.push('</ul>');
     }
-    parts.push('</ul>');
     parts.push('</details>');
   }
   parts.push('</nav>');
@@ -1772,13 +2428,17 @@ export const AUTHOR_SORT_SCRIPT = `
 })();
 `.trim();
 
-export function renderOverview(nav: NavSection[], limit: number, listLimit = limit): string {
+export function renderOverview(nav: NavSection[], limit: number, listLimit = limit, stats: readonly NavStat[] = []): string {
   const capNote =
     listLimit === limit
       ? `Up to ${formatCount(limit)} rows per report.`
       : `Up to ${formatCount(limit)} rows per report, or ${formatCount(listLimit)} for list reports.`;
+  const bookCount = navStatValue(stats, 'book_id');
+  const coverage = bookCount
+    ? `covering ${bookCount} books, ${navStatValue(stats, 'has a work id')} editions with a work ID, ${navStatValue(stats, 'works')} works, ${navStatValue(stats, 'author_id')} authors, and ${navStatValue(stats, 'list votes')} list votes`
+    : 'from a local Goodreads database';
   const parts = [
-    `<p>Static reports generated from the local Goodreads database. ${capNote} <a href="${ABOUT_REPORT.href}">About this project</a>.</p>`,
+    `<p>Goodreads Zeitgeist is a collection of site-wide Goodreads statistics ${coverage}. Reports span ratings, skewness, variance, genres, publication years, lists, and tags. ${capNote} <a href="${ABOUT_REPORT.href}">About this project</a> documents the scope and methodology.</p>`,
   ];
   for (const section of nav) {
     if (section.label === 'Overall' || section.items.length === 0) continue;
@@ -1868,16 +2528,18 @@ interface BooksRow {
   is_bad: number | null;
   work_id: string | null;
   is_work_rep: number | null;
-  pages: number | null;
+  genres: string | null;
 }
 
-interface BookPageRow {
+export interface BookPageRow {
   id: string;
   title: string | null;
   author: string | null;
   author_id: string | null;
   work_id: string | null;
   published: string | null;
+  genres: string | null;
+  pages: number | null;
   is_work_rep: number | null;
   reviews_count: string | null;
   currently_reading: number | null;
@@ -1885,6 +2547,7 @@ interface BookPageRow {
   editions_count: number | null;
   ratings: string | number | null;
   avg_rating: number | null;
+  first_seen: string | null;
   ratings_skewness: number | null;
   ratings_variance: number | null;
   ratings_kurtosis: number | null;
@@ -1894,6 +2557,25 @@ function toInt(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const parsed = typeof value === 'number' ? value : parseInt(String(value).replace(/,/g, ''), 10);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+// books.genres is a JSON array string (e.g. ["Fiction","Young Adult"]). Return
+// its first non-blank entry, or '' when the column is empty/unparseable.
+export function firstGenre(raw: string | null | undefined): string {
+  if (!raw) return '';
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (typeof entry === 'string' && entry.trim()) return entry.trim();
+      }
+      return '';
+    }
+    if (typeof parsed === 'string') return parsed.trim();
+  } catch {
+    // Not JSON (older/partial rows): ignore rather than surfacing a broken label.
+  }
+  return '';
 }
 
 type BookMetricValues = Partial<Record<BookMetricId, number | null>>;
@@ -2193,12 +2875,13 @@ function addBookPageMetrics(acc: ScopeAccumulator, row: BookPageRow, metrics: Bo
 // just the surviving ids afterwards (see resolveBookTitles).
 export function scanBooks(
   accumulators: Accumulators,
-  pageFrequency: Map<number, number>,
   limit: number,
   yearHeaps: Map<number, YearBook[]> = new Map(),
+  highestRatedYearCounts: Map<number, number> = new Map(),
+  publicationYearTallies: Map<string, BookPublicationYearTally> = new Map(),
 ): void {
   const sql =
-    'SELECT id, title, author, author_id, ratings, avg_rating, published, is_bad, work_id, is_work_rep, pages FROM books';
+    'SELECT id, title, author, author_id, ratings, avg_rating, published, is_bad, work_id, is_work_rep, genres FROM books';
   const yearCandidates = new Map<number, Map<string, YearBook>>();
   for (const row of streamRows<BooksRow>(sql)) {
     const value = toInt(row.ratings) ?? 0;
@@ -2223,10 +2906,22 @@ export function scanBooks(
       accumulators['work-id'].total++;
       addValue(accumulators['work-id'].metrics.ratings, value, book, limit);
     }
-    if (Number(row.is_work_rep) === 1) {
+    const isWorkRep = Number(row.is_work_rep) === 1;
+    if (isWorkRep) {
       accumulators.works.total++;
       addValue(accumulators.works.metrics.ratings, value, book, limit);
     }
+
+    const publishedKey = row.published ?? '';
+    const publicationTally = publicationYearTallies.get(publishedKey) ?? {
+      bookId: 0,
+      hasWorkId: 0,
+      works: 0,
+    };
+    publicationTally.bookId++;
+    if (hasWorkId) publicationTally.hasWorkId++;
+    if (isWorkRep) publicationTally.works++;
+    publicationYearTallies.set(publishedKey, publicationTally);
 
     // Highest Rated by Year: drop flagged books, require >= 1,000 ratings, and
     // collapse editions of one work before filling the top-N heap.
@@ -2252,17 +2947,15 @@ export function scanBooks(
           candidates = new Map();
           yearCandidates.set(year, candidates);
         }
-        const candidate: YearBook = { id, title, author, authorId, avgRating, ratings: value, year };
+        const candidate: YearBook = { id, title, author, authorId, avgRating, ratings: value, year, genre: firstGenre(row.genres) };
         const current = candidates.get(groupKey);
         if (!current || isBetterYearEdition(candidate, current)) candidates.set(groupKey, candidate);
       }
     }
-
-    const pages = toInt(row.pages);
-    if (pages !== null && pages > 0) pageFrequency.set(pages, (pageFrequency.get(pages) ?? 0) + 1);
   }
 
   for (const [year, candidates] of yearCandidates) {
+    highestRatedYearCounts.set(year, candidates.size);
     const heap: YearBook[] = [];
     for (const candidate of candidates.values()) {
       pushTop(heap, candidate, YEAR_REPORT_LIMIT, compareYearWorstFirst);
@@ -2400,6 +3093,7 @@ export function scanBookPages(accumulators: Accumulators, limit: number): void {
 const ENGLISH_WORKS_SQL = `
   WITH english AS (
     SELECT b.id, b.title, b.author, b.author_id, b.work_id, b.published, b.ratings, b.avg_rating,
+            b.genres, b.pages, b.first_seen,
            0 AS is_work_rep,
            bp.reviews_count, bp.currently_reading, bp.to_read, bp.editions_count,
            bp.ratings_skewness, bp.ratings_variance, bp.ratings_kurtosis,
@@ -2412,7 +3106,7 @@ const ENGLISH_WORKS_SQL = `
     WHERE bp.language = 'English'
       AND b.work_id IS NOT NULL AND b.work_id != ''
   )
-  SELECT id, title, author, author_id, work_id, published, ratings, avg_rating, is_work_rep,
+  SELECT id, title, author, author_id, work_id, published, ratings, avg_rating, is_work_rep, genres, pages, first_seen,
          reviews_count, currently_reading, to_read, editions_count,
          ratings_skewness, ratings_variance, ratings_kurtosis
   FROM english
@@ -2454,17 +3148,158 @@ export function dedupeEnglishWorks(rows: BookPageRow[]): BookPageRow[] {
   return [...best.values()];
 }
 
+export const LONGEST_WORKS_REPORT_LIMIT = 1000;
+
+export interface LongestWorkRow {
+  id: string;
+  title: string;
+  author: string;
+  authorId: string;
+  workId: string;
+  genre: string;
+  pages: number;
+  ratings: number;
+  avgRating: number | null;
+}
+
+export interface LongestWorksCollector {
+  works: LongestWorkRow[];
+  total: number;
+}
+
+export interface RecentlyDiscoveredRow {
+  id: string;
+  workId: string;
+  title: string;
+  author: string;
+  authorId: string;
+  firstSeen: string;
+  ratings: number;
+  avgRating: number | null;
+  bookRows?: number;
+}
+
+export interface RecentlyDiscoveredCollector {
+  rows: RecentlyDiscoveredRow[];
+}
+
+// Worst-first ordering for the bounded top-N heap: fewer pages is worse, then
+// fewer ratings, then a larger id.
+function compareLongestWorkWorstFirst(a: LongestWorkRow, b: LongestWorkRow): number {
+  if (a.pages !== b.pages) return a.pages - b.pages;
+  if (a.ratings !== b.ratings) return a.ratings - b.ratings;
+  if (a.id === b.id) return 0;
+  return a.id > b.id ? -1 : 1;
+}
+
+// Rank the same representative editions the Works (English) reports use — one
+// row per English work after dedupeEnglishWorks — by that edition's page count.
+// Works without a positive page count are skipped.
+function compareRecentlyDiscoveredWorstFirst(a: RecentlyDiscoveredRow, b: RecentlyDiscoveredRow): number {
+  if (a.firstSeen !== b.firstSeen) return a.firstSeen < b.firstSeen ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return Number(a.id) < Number(b.id) ? -1 : 1;
+}
+
+export function collectRecentlyDiscoveredEnglishWorks(
+  works: BookPageRow[],
+  limit: number = RECENTLY_DISCOVERED_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+): RecentlyDiscoveredRow[] {
+  const heap: RecentlyDiscoveredRow[] = [];
+  for (const row of works) {
+    const firstSeen = row.first_seen;
+    if (!firstSeen) continue;
+    const ratings = toInt(row.ratings) ?? 0;
+    if (ratings < minRatings) continue;
+    pushTop(
+      heap,
+      {
+        id: String(row.id),
+        workId: row.work_id ?? '',
+        title: row.title ?? '',
+        author: row.author ?? '',
+        authorId: row.author_id ?? '',
+        firstSeen,
+        ratings,
+        avgRating: parseAvgRating(row.avg_rating),
+      },
+      limit,
+      compareRecentlyDiscoveredWorstFirst,
+    );
+  }
+  return [...heap].sort((a, b) => compareRecentlyDiscoveredWorstFirst(b, a));
+}
+
+export function collectLongestWorks(
+  works: BookPageRow[],
+  limit: number = LONGEST_WORKS_REPORT_LIMIT,
+): LongestWorksCollector {
+  const heap: LongestWorkRow[] = [];
+  let total = 0;
+  for (const row of works) {
+    const pages = toInt(row.pages);
+    if (pages === null || pages <= 0) continue;
+    total++;
+    pushTop(
+      heap,
+      {
+        id: String(row.id),
+        title: row.title ?? '',
+        author: row.author ?? '',
+        authorId: row.author_id ?? '',
+        workId: row.work_id ?? '',
+        genre: firstGenre(row.genres),
+        pages,
+        ratings: toInt(row.ratings) ?? 0,
+        avgRating: parseAvgRating(row.avg_rating),
+      },
+      limit,
+      compareLongestWorkWorstFirst,
+    );
+  }
+  const ordered = [...heap].sort((a, b) => compareLongestWorkWorstFirst(b, a));
+  return { works: ordered, total };
+}
+
 export function scanEnglishWorks(
   accumulators: Accumulators,
   limit: number,
   topRatedYearHeaps: Map<number, YearBook[]> = new Map(),
+  topRatedYearCounts: Map<number, number> = new Map(),
+  englishPublicationYearCounts: Map<string, number> = new Map(),
+  longestWorks: LongestWorksCollector | null = null,
+  pageFrequency: Map<number, number> | null = null,
+  recentlyDiscovered: RecentlyDiscoveredCollector | null = null,
 ): void {
   const acc = accumulators['works-en'];
   const bookPageMetrics = BOOK_METRICS.filter((metric) => metric.source === 'book_page');
   const yearCandidates = new Map<number, Map<string, YearBook>>();
-  for (const row of dedupeEnglishWorks([...streamRows<BookPageRow>(ENGLISH_WORKS_SQL)])) {
+  const works = dedupeEnglishWorks([...streamRows<BookPageRow>(ENGLISH_WORKS_SQL)]);
+  if (pageFrequency) {
+    // Keep the page-count histogram on exactly the same pool as the
+    // longest-works report: one deduped representative English edition per work.
+    for (const row of works) {
+      const pages = toInt(row.pages);
+      if (pages !== null && pages > 0) pageFrequency.set(pages, (pageFrequency.get(pages) ?? 0) + 1);
+    }
+  }
+  if (recentlyDiscovered) {
+    recentlyDiscovered.rows = collectRecentlyDiscoveredEnglishWorks(works, RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS);
+  }
+  if (longestWorks) {
+    const collected = collectLongestWorks(works);
+    longestWorks.works = collected.works;
+    longestWorks.total = collected.total;
+  }
+  for (const row of works) {
     const value = toInt(row.ratings) ?? 0;
     acc.total++;
+    const publishedKey = row.published ?? '';
+    englishPublicationYearCounts.set(
+      publishedKey,
+      (englishPublicationYearCounts.get(publishedKey) ?? 0) + 1,
+    );
     addValue(
       acc.metrics.ratings,
       value,
@@ -2498,6 +3333,7 @@ export function scanEnglishWorks(
         avgRating: parseAvgRating(row.avg_rating) ?? 0,
         ratings: value,
         year,
+        genre: firstGenre(row.genres),
       };
       let candidates = yearCandidates.get(year);
       if (!candidates) {
@@ -2510,6 +3346,7 @@ export function scanEnglishWorks(
   }
 
   for (const [year, candidates] of yearCandidates) {
+    topRatedYearCounts.set(year, candidates.size);
     const heap: YearBook[] = [];
     for (const candidate of candidates.values()) {
       pushTop(heap, candidate, YEAR_REPORT_LIMIT, compareTopRatedYearWorstFirst);
@@ -2683,15 +3520,79 @@ export function renderBookMetricPage(scope: BookScope, metric: BookMetric, acc: 
   return parts.join('\n');
 }
 
+// Row data attributes for the client-side sort on the highest review ratio
+// reports. The ratio keeps full precision in the attribute so sorting is not
+// tied to the three-decimal display value.
+export type DerivedSortField = 'ratio' | 'reviews' | 'ratings';
+
+export const DERIVED_SORT_ATTRIBUTES: Record<DerivedSortField, string> = {
+  ratio: 'ratio',
+  reviews: 'reviews',
+  ratings: 'ratings',
+};
+
+export const DERIVED_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#derived-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'ratio';
+  var dir = table.getAttribute('data-default-direction') === 'asc' ? 'asc' : 'desc';
+  var dataAttrs = ${JSON.stringify(DERIVED_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    return raw === null || raw === '' ? null : Number(raw);
+  }
+  function bookId(row) { return row.getAttribute('data-book-id') || ''; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field;
+    dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field);
+      var bv = value(b, field);
+      if (av === null && bv !== null) return 1;
+      if (bv === null && av !== null) return -1;
+      if (av !== null && bv !== null && av !== bv) {
+        return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      }
+      return bookId(a).localeCompare(bookId(b));
+    });
+    rows.forEach(function (row) { tbody.appendChild(row); });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      apply(field, field === key && dir === 'desc' ? 'asc' : 'desc');
+    });
+  });
+  refresh();
+})();
+`.trim();
+
 export function renderDerivedTable(heap: DerivedBook[], report: DerivedReport, showWorkId: boolean): string {
   if (heap.length === 0) return '<p>No books matched this report.</p>';
 
   // The distribution-stat reports (skewness/variance/kurtosis) show the source
   // edition's average rating instead of its Work ID. Other derived reports keep
   // the scope-driven Work ID column.
+  const isRatioReport = report.kind === 'review-ratio';
   const isDistributionStat =
     report.kind === 'skewness' || report.kind === 'variance' || report.kind === 'kurtosis';
   const showWorkIdColumn = showWorkId && !isDistributionStat;
+  const sortableHead = (field: DerivedSortField, label: string): string =>
+    `<th class="num${field === 'ratio' ? ' rank-metric' : ''}"><button type="button" class="sort-btn" data-sort="${field}">${escapeHtml(
+      label,
+    )} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
 
   const books = [...heap].sort((a, b) => compareDerivedWorstFirst(b, a, report.direction));
   const rows = books.map((book, index) => {
@@ -2705,20 +3606,34 @@ export function renderDerivedTable(heap: DerivedBook[], report: DerivedReport, s
             : '—'
         }</td>`
       : '';
-    const valueCell = `<td class="num">${formatDerivedValue(report.kind, book.value)}</td>`;
+    const sortDataAttrs = isRatioReport
+      ? ` data-book-id="${escapeHtml(book.id)}" data-ratio="${book.value}" data-reviews="${book.reviews}" data-ratings="${book.ratings}"`
+      : '';
+    const valueCell = `<td class="num${isRatioReport ? ' rank-metric' : ''}">${formatDerivedValue(
+      report.kind,
+      book.value,
+    )}</td>`;
     const avgRatingCell = isDistributionStat
       ? `<td class="num">${book.avgRating === null || book.avgRating === undefined ? '—' : book.avgRating.toFixed(2)}</td>`
       : '';
-    const reviewsCell =
-      report.kind === 'review-ratio' ? `<td class="num">${formatCount(book.reviews)}</td>` : '';
-    return `<tr><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td>${workCell}${valueCell}${avgRatingCell}${reviewsCell}<td class="num">${formatCount(book.ratings)}</td></tr>`;
+    const reviewsCell = isRatioReport ? `<td class="num">${formatCount(book.reviews)}</td>` : '';
+    return `<tr${sortDataAttrs}><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td>${workCell}${valueCell}${avgRatingCell}${reviewsCell}<td class="num">${formatCount(book.ratings)}</td></tr>`;
   });
   const workHead = showWorkIdColumn ? '<th>Work ID</th>' : '';
   const avgRatingHead = isDistributionStat ? '<th class="num">Avg rating</th>' : '';
-  const reviewsHead = report.kind === 'review-ratio' ? '<th class="num">Reviews</th>' : '';
+  const valueHead = isRatioReport
+    ? sortableHead('ratio', report.valueLabel)
+    : `<th class="num">${escapeHtml(report.valueLabel)}</th>`;
+  const reviewsHead = isRatioReport ? sortableHead('reviews', 'Reviews') : '';
+  const ratingsHead = isRatioReport
+    ? sortableHead('ratings', '# ratings')
+    : '<th class="num"># ratings</th>';
+  const tableAttrs = isRatioReport
+    ? ` id="derived-table" data-default-sort="ratio" data-default-direction="${report.direction}"`
+    : '';
   return [
-    '<table>',
-    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th>${workHead}<th class="num">${escapeHtml(report.valueLabel)}</th>${avgRatingHead}${reviewsHead}<th class="num"># ratings</th></tr></thead>`,
+    `<table${tableAttrs}>`,
+    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th>${workHead}${valueHead}${avgRatingHead}${reviewsHead}${ratingsHead}</tr></thead>`,
     '<tbody>',
     rows.join('\n'),
     '</tbody>',
@@ -3088,6 +4003,21 @@ export function renderListHistogramsPage(data: ListHistograms): string {
   ].join('\n');
 }
 
+function mapListUpdatedRow(row: ListUpdatedDbRow): ListUpdatedRow {
+  return {
+    listId: String(row.list_id),
+    title: row.title || String(row.list_id),
+    numBooks: toInt(row.num_books),
+    numVoters: toInt(row.num_voters),
+    numLikes: toInt(row.num_likes),
+    createdAt: row.created_at || null,
+    creatorId: row.creator_id || null,
+    creatorName: row.creator_name || null,
+    numChanged: toInt(row.num_changed) ?? 0,
+    lastChanged: row.last_changed,
+  };
+}
+
 // Changes are only recorded once a list has been observed twice with different
 // tracked header values. Rows with NULL last_changed (new/never-changed lists)
 // are excluded so the report is about updates, not discovery. The cap is
@@ -3104,18 +4034,22 @@ export function loadListUpdatedRows(limit = LIST_UPDATED_REPORT_LIMIT): ListUpda
        LIMIT ?`,
     )
     .all(limit) as ListUpdatedDbRow[];
-  return rows.map((row) => ({
-    listId: String(row.list_id),
-    title: row.title || String(row.list_id),
-    numBooks: toInt(row.num_books),
-    numVoters: toInt(row.num_voters),
-    numLikes: toInt(row.num_likes),
-    createdAt: row.created_at || null,
-    creatorId: row.creator_id || null,
-    creatorName: row.creator_name || null,
-    numChanged: toInt(row.num_changed) ?? 0,
-    lastChanged: row.last_changed,
-  }));
+  return rows.map(mapListUpdatedRow);
+}
+
+export function loadListMostChangesRows(limit = LIST_UPDATED_REPORT_LIMIT): ListUpdatedRow[] {
+  const rows = getDb()
+    .prepare(
+      `SELECT m.list_id, s.list_name AS title, m.num_books, m.num_voters, m.num_likes,
+              m.created_at, m.creator_id, m.creator_name, m.num_changed, m.last_changed
+       FROM list_meta m
+       LEFT JOIN list_scrapes s ON s.list_id = m.list_id
+       WHERE m.last_changed IS NOT NULL AND COALESCE(m.num_changed, 0) > 0
+       ORDER BY m.num_changed DESC, m.last_changed DESC, m.list_id ASC
+       LIMIT ?`,
+    )
+    .all(limit) as ListUpdatedDbRow[];
+  return rows.map(mapListUpdatedRow);
 }
 
 interface ListSitemapGapDbRow {
@@ -3235,6 +4169,14 @@ function queryListSitemapGapRows(settings: ListSitemapGapSettings): ListSitemapG
 
 // Used only for the report intro; the published rows stay bounded by the fixed
 // 2000 cap and are loaded by the single query above.
+function countAllListSitemapGaps(settings: ListSitemapGapSettings): number {
+  if (!settings.snapshotDate) return 0;
+  const result = getDb()
+    .prepare(`${LIST_SITEMAP_GAP_CANDIDATES_SQL} SELECT COUNT(*) AS c FROM candidates`)
+    .get(settings.errorCutoff, settings.snapshotDate) as { c: number };
+  return Number(result.c);
+}
+
 function countWithheldListSitemapGaps(settings: ListSitemapGapSettings): number {
   if (!settings.snapshotDate) return 0;
   const result = getDb()
@@ -3256,6 +4198,11 @@ export function loadListSitemapGapRows(options: {
   return queryListSitemapGapRows(resolveListSitemapGapSettings(options));
 }
 
+function listLikesPerVoter(row: ListRow): number | null {
+  if (row.numLikes === null || row.numVoters <= 0) return null;
+  return row.numLikes / row.numVoters;
+}
+
 function listSortValue(row: ListRow, field: ListSortField): number | string | null {
   switch (field) {
     case 'numBooks':
@@ -3264,6 +4211,8 @@ function listSortValue(row: ListRow, field: ListSortField): number | string | nu
       return row.numVoters;
     case 'numLikes':
       return row.numLikes;
+    case 'likesPerVoter':
+      return listLikesPerVoter(row);
     case 'createdAt':
       return row.createdAt;
   }
@@ -3322,9 +4271,28 @@ export function aggregateListCreators(rows: ListRow[]): ListCreatorRow[] {
   return [...creators.values()];
 }
 
-export function sortListCreators(creators: ListCreatorRow[]): ListCreatorRow[] {
+function listCreatorSortValue(
+  creator: ListCreatorRow,
+  sortBy: ListCreatorSortField,
+): number | null {
+  if (sortBy === 'books') return creator.numBooks;
+  // Creators with no recorded likes are sorted behind everyone with a value,
+  // matching the blank data-likes cells and the client-side sort script.
+  if (sortBy === 'likes') return creator.hasLikes ? creator.numLikes : null;
+  if (sortBy === 'voters') return creator.numVoters;
+  return creator.numLists;
+}
+
+export function sortListCreators(
+  creators: ListCreatorRow[],
+  sortBy: ListCreatorSortField = 'lists',
+): ListCreatorRow[] {
   return [...creators].sort((a, b) => {
-    if (a.numLists !== b.numLists) return b.numLists - a.numLists;
+    const av = listCreatorSortValue(a, sortBy);
+    const bv = listCreatorSortValue(b, sortBy);
+    if (av === null && bv !== null) return 1;
+    if (bv === null && av !== null) return -1;
+    if (av !== null && bv !== null && av !== bv) return bv - av;
     if (a.creatorId !== b.creatorId) {
       if (a.creatorId === null) return 1;
       if (b.creatorId === null) return -1;
@@ -3339,6 +4307,7 @@ const LIST_FIELDS: { field: ListSortField; label: string }[] = [
   { field: 'numBooks', label: 'Books' },
   { field: 'numVoters', label: 'Voters' },
   { field: 'numLikes', label: 'Likes' },
+  { field: 'likesPerVoter', label: 'Likes/Voter' },
   { field: 'createdAt', label: 'Created' },
 ];
 
@@ -3348,6 +4317,7 @@ export const LIST_SORT_ATTRIBUTES: Record<ListSortField, string> = {
   numBooks: 'books',
   numVoters: 'voters',
   numLikes: 'likes',
+  likesPerVoter: 'likes-per-voter',
   createdAt: 'created',
 };
 
@@ -3409,9 +4379,12 @@ export function renderListTable(rows: ListRow[], sortBy: ListSortField): string 
         : escapeHtml(row.creatorName || '—');
       const likes = row.numLikes === null ? '—' : formatCount(row.numLikes);
       const likesValue = row.numLikes === null ? '' : String(row.numLikes);
+      const likesPerVoter = listLikesPerVoter(row);
+      const likesPerVoterText = likesPerVoter === null ? '—' : likesPerVoter.toFixed(2);
+      const likesPerVoterValue = likesPerVoter === null ? '' : String(likesPerVoter);
       const created = row.createdAt ? escapeHtml(row.createdAt) : '—';
       const createdValue = row.createdAt ? escapeHtml(row.createdAt) : '';
-      return `<tr data-list-id="${escapeHtml(row.listId)}" data-books="${row.numBooks}" data-voters="${row.numVoters}" data-likes="${likesValue}" data-created="${createdValue}"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td class="num">${formatCount(row.numBooks)}</td><td class="num">${formatCount(row.numVoters)}</td><td class="num">${likes}</td><td class="date">${created}</td><td>${creator}</td></tr>`;
+      return `<tr data-list-id="${escapeHtml(row.listId)}" data-books="${row.numBooks}" data-voters="${row.numVoters}" data-likes="${likesValue}" data-likes-per-voter="${likesPerVoterValue}" data-created="${createdValue}"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td class="num">${formatCount(row.numBooks)}</td><td class="num">${formatCount(row.numVoters)}</td><td class="num">${likes}</td><td class="num">${likesPerVoterText}</td><td class="date">${created}</td><td>${creator}</td></tr>`;
     })
     .join('\n');
 
@@ -3424,6 +4397,137 @@ export function renderListTable(rows: ListRow[], sortBy: ListSortField): string 
     '</tbody>',
     '</table>',
   ].join('\n');
+}
+
+export function loadRecentlyDiscoveredBooks(
+  limit: number = RECENTLY_DISCOVERED_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+): RecentlyDiscoveredRow[] {
+  const db = getDb();
+  const rows = db.prepare(`
+    SELECT id, work_id, title, author, author_id, first_seen, ratings, avg_rating
+      FROM books
+     WHERE first_seen IS NOT NULL AND first_seen != ''
+       AND ratings >= ?
+     ORDER BY first_seen DESC, CAST(id AS INTEGER) DESC
+     LIMIT ?
+  `).all(minRatings, limit) as any[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    workId: row.work_id ?? '',
+    title: row.title ?? '',
+    author: row.author ?? '',
+    authorId: row.author_id ?? '',
+    firstSeen: String(row.first_seen),
+    ratings: toInt(row.ratings) ?? 0,
+    avgRating: parseAvgRating(row.avg_rating),
+  }));
+}
+
+export function loadRecentlyDiscoveredWorkReps(
+  limit: number = RECENTLY_DISCOVERED_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+): RecentlyDiscoveredRow[] {
+  const db = getDb();
+  const rows = db.prepare(`
+    SELECT id, work_id, title, author, author_id, first_seen, ratings, avg_rating
+      FROM books
+     WHERE is_work_rep = 1 AND first_seen IS NOT NULL AND first_seen != ''
+       AND ratings >= ?
+     ORDER BY first_seen DESC, CAST(id AS INTEGER) DESC
+     LIMIT ?
+  `).all(minRatings, limit) as any[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    workId: row.work_id ?? '',
+    title: row.title ?? '',
+    author: row.author ?? '',
+    authorId: row.author_id ?? '',
+    firstSeen: String(row.first_seen),
+    ratings: toInt(row.ratings) ?? 0,
+    avgRating: parseAvgRating(row.avg_rating),
+  }));
+}
+
+export function loadRecentlyDiscoveredWorkIds(
+  limit: number = RECENTLY_DISCOVERED_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+): RecentlyDiscoveredRow[] {
+  const db = getDb();
+  const rows = db.prepare(`
+    WITH reps AS (
+      SELECT id, work_id, title, author, author_id, ratings, avg_rating,
+             ROW_NUMBER() OVER (
+               PARTITION BY work_id
+               ORDER BY CASE WHEN is_work_rep = 1 THEN 0 ELSE 1 END, ratings DESC, CAST(id AS INTEGER) ASC
+             ) AS rn
+        FROM books
+       WHERE work_id IS NOT NULL AND work_id != ''
+         AND ratings >= ?
+    )
+    SELECT reps.id, reps.work_id, reps.title, reps.author, reps.author_id, reps.ratings, reps.avg_rating,
+           MIN(b.first_seen) AS discovered, COUNT(*) AS book_rows
+      FROM books b
+      JOIN reps ON reps.work_id = b.work_id AND reps.rn = 1
+     WHERE b.work_id IS NOT NULL AND b.work_id != ''
+       AND b.first_seen IS NOT NULL AND b.first_seen != ''
+     GROUP BY b.work_id
+     ORDER BY discovered DESC, CAST(reps.id AS INTEGER) DESC
+     LIMIT ?
+  `).all(minRatings, limit) as any[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    workId: row.work_id ?? '',
+    title: row.title ?? '',
+    author: row.author ?? '',
+    authorId: row.author_id ?? '',
+    firstSeen: String(row.discovered),
+    ratings: toInt(row.ratings) ?? 0,
+    avgRating: parseAvgRating(row.avg_rating),
+    bookRows: Number(row.book_rows) || 0,
+  }));
+}
+
+export interface RecentlyDiscoveredAuthorRow {
+  id: string;
+  name: string;
+  firstSeen: string;
+  numRatings: number;
+  numReviews: number;
+  numShelves: number;
+  avgRating: number | null;
+}
+
+// Mirrors the books "recently discovered" report, but keyed on authors.first_seen
+// and filtered by authors.num_ratings. first_seen is stamped on insert and never
+// re-stamped, so this is a true discovery order for authors added after live
+// stamping began (older rows are backfilled; see the page caveat).
+export function loadRecentlyDiscoveredAuthors(
+  limit: number = RECENTLY_DISCOVERED_AUTHORS_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_AUTHORS_MIN_RATINGS,
+  maxRatings: number | null = null,
+): RecentlyDiscoveredAuthorRow[] {
+  const db = getDb();
+  const maxClause = maxRatings === null ? '' : 'AND num_ratings <= ?';
+  const params: number[] = maxRatings === null ? [minRatings, limit] : [minRatings, maxRatings, limit];
+  const rows = db.prepare(`
+    SELECT id, name, first_seen, num_ratings, num_reviews, num_shelves, average_rating
+      FROM authors
+     WHERE first_seen IS NOT NULL AND first_seen != ''
+       AND num_ratings >= ?
+       ${maxClause}
+     ORDER BY first_seen DESC, CAST(id AS INTEGER) DESC
+     LIMIT ?
+  `).all(...params) as any[];
+  return rows.map((row) => ({
+    id: String(row.id),
+    name: row.name ?? String(row.id),
+    firstSeen: String(row.first_seen),
+    numRatings: toInt(row.num_ratings) ?? 0,
+    numReviews: toInt(row.num_reviews) ?? 0,
+    numShelves: toInt(row.num_shelves) ?? 0,
+    avgRating: parseAvgRating(row.average_rating),
+  }));
 }
 
 // Active memberships are pairs still on their lists. The cap count is repeated
@@ -3543,6 +4647,29 @@ export function loadBookListReportRows(
          GROUP BY lb.book_id
          ORDER BY totalVotes DESC, CAST(lb.book_id AS INTEGER), lb.book_id
          LIMIT @limit`;
+      break;
+    case 'highest-list-rating-ratio':
+      // Lists per 100 cached Goodreads ratings. Zero/missing ratings cannot
+      // produce a ratio, so they are excluded before bucketing.
+      sql = `
+        SELECT lb.book_id AS bookId,
+               COALESCE(bk.title, lb.book_id) AS title,
+               COALESCE(bk.author, '') AS author,
+               COALESCE(bk.author_id, '') AS authorId,
+               COUNT(*) AS listCount,
+               NULL AS totalVotes, NULL AS score, NULL AS votes, NULL AS voteShare,
+               bk.ratings AS ratings,
+               NULL AS listId, NULL AS listName, NULL AS numVoters,
+               NULL AS reportedRank, NULL AS position, NULL AS lastSeen
+          FROM list_books lb
+          LEFT JOIN books bk ON bk.id = lb.book_id
+         WHERE lb.gone_at IS NULL
+           AND bk.ratings > 0
+           ${bucketFilter}
+         GROUP BY lb.book_id
+        ORDER BY (100.0 * COUNT(*) / bk.ratings) DESC, COUNT(*) DESC,
+                 CAST(lb.book_id AS INTEGER), lb.book_id
+        LIMIT @limit`;
       break;
     case 'highest-list-score':
       // Goodreads' displayed rank is not a row position, so the best row for a
@@ -3716,7 +4843,7 @@ export function renderBookListReportIntro(
     : '';
   const { base, bucket } = resolveBookListReportKind(kind);
   const bucketNote = bucket
-    ? ` ${RATING_BUCKETS.find((entry) => entry.key === bucket)!.note}`
+    ? ` ${ALL_RATING_BUCKETS.find((entry) => entry.key === bucket)![base === 'highest-list-rating-ratio' ? 'ratioNote' : 'note']}`
     : '';
   let caveat: string;
   switch (base) {
@@ -3725,6 +4852,9 @@ export function renderBookListReportIntro(
       break;
     case 'most-list-votes':
       caveat = 'Votes are summed per list: the same voter on two lists counts twice, so this is votes cast across lists, not unique voters.';
+      break;
+    case 'highest-list-rating-ratio':
+      caveat = 'Ratio = active list memberships ÷ cached Goodreads ratings × 100 (lists per 100 ratings). Cached ratings may be stale, and each membership counts once, so a book on two lists is counted twice.';
       break;
     case 'highest-list-score':
       caveat = "Goodreads scores are list-relative (they depend on list size and voters), so this is the highest raw observed score, not a cross-list normalized ranking; highest-vote-share is the comparable alternative.";
@@ -3745,10 +4875,21 @@ export function renderBookListReportIntro(
   return `<p>${population}${capNote}${bucketNote} ${caveat}${sortHint}</p>`;
 }
 
-export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookListReportKind): string {
+export interface BookListReportTableOptions {
+  // The creator-only unreviewed page reuses the 1k+ kind but intentionally keeps
+  // the published split report's original columns.
+  showListRatingRatio?: boolean;
+}
+
+export function renderBookListReportTable(
+  rows: ListBookReportRow[],
+  kind: BookListReportKind,
+  options: BookListReportTableOptions = {},
+): string {
   if (rows.length === 0) return '<p>No books matched this report.</p>';
 
-  const { base } = resolveBookListReportKind(kind);
+  const { base, bucket } = resolveBookListReportKind(kind);
+  const showListRatingRatio = options.showListRatingRatio ?? (bucket !== null || base === 'highest-list-rating-ratio');
   const numOrDash = (value: number | null): string => value === null ? '—' : formatCount(value);
   const plainOrDash = (value: number | null): string => value === null ? '—' : String(value);
   const shareOrDash = (value: number | null): string => value === null ? '—' : `${(value * 100).toFixed(1)}%`;
@@ -3757,6 +4898,14 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
   const ratioOrDash = (value: number | null): string =>
     value === null ? '—' : `${Number(value.toPrecision(3))}×`;
   const pctOrDash = (value: number | null): string => value === null ? '—' : `${(value * 100).toFixed(2)}%`;
+  // Lists per 100 cached Goodreads ratings. Full precision stays in the sort
+  // attribute; the cell is rounded to two decimals, e.g. 0.36 or 14.38.
+  const listRatingRatioValue = (row: ListBookReportRow): number | null =>
+    row.listCount !== null && row.ratings !== null && row.ratings > 0
+      ? (100 * row.listCount) / row.ratings
+      : null;
+  const listRatingRatioOrDash = (value: number | null): string =>
+    value === null ? '—' : value.toFixed(2);
   const ratioValue = (row: ListBookReportRow): number | null =>
     row.totalVotes !== null && row.ratings !== null && row.ratings > 0
       ? row.totalVotes / row.ratings
@@ -3777,6 +4926,7 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
       lists: row.listCount,
       votes: base === 'most-lists' ? null : row.totalVotes,
       ratings: row.ratings,
+      listRatingRatio: listRatingRatioValue(row),
       rank: row.reportedRank,
       rankPct: row.bestRankPct,
       ratio: ratioValue(row),
@@ -3796,10 +4946,13 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
     let cells: string;
     switch (base) {
       case 'most-lists':
-        cells = `<td class="num">${numOrDash(row.listCount)}</td><td class="num">${numOrDash(row.ratings)}</td>`;
+        cells = `<td class="num">${numOrDash(row.listCount)}</td><td class="num">${numOrDash(row.ratings)}</td>${showListRatingRatio ? `<td class="num">${listRatingRatioOrDash(listRatingRatioValue(row))}</td>` : ''}`;
         break;
       case 'most-list-votes':
-        cells = `<td class="num">${numOrDash(row.totalVotes)}</td><td class="num">${numOrDash(row.listCount)}</td><td class="num">${numOrDash(row.ratings)}</td>`;
+        cells = `<td class="num">${numOrDash(row.totalVotes)}</td><td class="num">${numOrDash(row.listCount)}</td><td class="num">${numOrDash(row.ratings)}</td>${showListRatingRatio ? `<td class="num">${listRatingRatioOrDash(listRatingRatioValue(row))}</td>` : ''}`;
+        break;
+      case 'highest-list-rating-ratio':
+        cells = `<td class="num">${listRatingRatioOrDash(listRatingRatioValue(row))}</td><td class="num">${numOrDash(row.listCount)}</td><td class="num">${numOrDash(row.ratings)}</td>`;
         break;
       case 'highest-list-score':
         cells = `<td class="num">${numOrDash(row.score)}</td><td class="num">${numOrDash(row.votes)}</td><td class="num">${shareOrDash(row.voteShare)}</td><td>${listCell}</td><td class="num">${plainOrDash(row.reportedRank)}</td><td class="num">${plainOrDash(row.position)}</td><td class="date">${row.lastSeen ? escapeHtml(row.lastSeen) : '—'}</td>`;
@@ -3821,10 +4974,13 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
   let head: string;
   switch (base) {
     case 'most-lists':
-      head = `${sortableHead('lists', 'Lists')}${sortableHead('ratings', 'Ratings')}`;
+      head = `${sortableHead('lists', 'Lists')}${sortableHead('ratings', 'Ratings')}${showListRatingRatio ? sortableHead('listRatingRatio', 'List rating ratio') : ''}`;
       break;
     case 'most-list-votes':
-      head = `${sortableHead('votes', 'Votes')}${sortableHead('lists', 'Lists')}${sortableHead('ratings', 'Ratings')}`;
+      head = `${sortableHead('votes', 'Votes')}${sortableHead('lists', 'Lists')}${sortableHead('ratings', 'Ratings')}${showListRatingRatio ? sortableHead('listRatingRatio', 'List rating ratio') : ''}`;
+      break;
+    case 'highest-list-rating-ratio':
+      head = `${sortableHead('listRatingRatio', 'List rating ratio')}${sortableHead('lists', 'Lists')}${sortableHead('ratings', 'Ratings')}`;
       break;
     case 'highest-list-score':
       head = '<th class="num">Score</th><th class="num">Votes</th><th class="num">Vote share</th><th>List</th><th class="num">Reported rank</th><th class="num">Position</th><th>Last seen</th>';
@@ -3839,9 +4995,10 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
       head = `${sortableHead('lists', 'Popular lists')}${sortableHead('rank', 'Best rank')}${sortableHead('rankPct', 'Best rank %')}${sortableHead('votes', 'Votes')}${sortableHead('ratings', 'Ratings')}${sortableHead('ratio', 'Votes / ratings')}<th>Example list</th>${sortableHead('voters', 'List voters')}${sortableHead('lastSeen', 'Last seen', 'date')}`;
       break;
   }
-  const defaultSort = base === 'high-rank-on-popular-lists'
-    ? 'ratio'
-    : base === 'most-list-votes' ? 'votes' : 'lists';
+  let defaultSort = 'lists';
+  if (base === 'high-rank-on-popular-lists') defaultSort = 'ratio';
+  else if (base === 'most-list-votes') defaultSort = 'votes';
+  else if (base === 'highest-list-rating-ratio') defaultSort = 'listRatingRatio';
   return [
     `<table id="book-list-${kind}-table"${hasSortableBookListColumns(kind) ? ` data-default-sort="${defaultSort}"` : ''}>`,
     `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th>${head}</tr></thead>`,
@@ -3854,8 +5011,9 @@ export function renderBookListReportTable(rows: ListBookReportRow[], kind: BookL
 
 // Client-side sorting for the book-list reports with sortable columns. Each
 // page has one book-list table, so a prefix selector keeps the script shared.
-// The initial data-default-sort is applied on load so ratio-descending wins on
-// the popular-rank report even though the server emits a different order.
+// The initial data-default-sort is applied on load so list/rating ratio wins
+// on the ratio and popular-rank reports even when the server emits a different
+// order.
 export const BOOK_LIST_SORT_SCRIPT = `
 (function () {
   var table = document.querySelector('table[id^="book-list-"]');
@@ -3926,7 +5084,12 @@ export const BOOK_LIST_SORT_SCRIPT = `
 // A fixed snapshot ordered by the change ledger. Only the useful report fields
 // are shown, but the client can re-sort by change time, change count, books,
 // voters, or likes; ties always fall back to list_id ascending.
-export function renderListUpdatedTable(rows: ListUpdatedRow[]): string {
+export function renderListUpdatedTable(
+  rows: ListUpdatedRow[],
+  options: { tableId?: string; defaultSort?: keyof typeof LIST_UPDATED_SORT_ATTRIBUTES } = {},
+): string {
+  const tableId = options.tableId ?? 'list-updated-table';
+  const defaultSort = options.defaultSort ?? 'lastChanged';
   if (rows.length === 0) return '<p>No lists matched this report.</p>';
 
   const numOrDash = (value: number | null): string =>
@@ -3954,7 +5117,7 @@ export function renderListUpdatedTable(rows: ListUpdatedRow[]): string {
     .join('\n');
 
   return [
-    '<table id="list-updated-table" data-default-sort="lastChanged">',
+    `<table id="${escapeHtml(tableId)}" data-default-sort="${escapeHtml(defaultSort)}">`,
     `<thead><tr><th class="num">#</th>${sortableHead('lastChanged', 'Last changed', 'date')}${sortableHead('numChanged', 'Changes', 'num')}<th>List</th>${sortableHead('numBooks', 'Books', 'num')}${sortableHead('numVoters', 'Voters', 'num')}${sortableHead('numLikes', 'Likes', 'num')}<th class="date">Created</th><th>Creator</th></tr></thead>`,
     '<tbody>',
     body,
@@ -3963,14 +5126,18 @@ export function renderListUpdatedTable(rows: ListUpdatedRow[]): string {
   ].join('\n');
 }
 
-export const LIST_UPDATED_SORT_SCRIPT = `
+export function buildListUpdatedSortScript(
+  tableId: string,
+  defaultSort: keyof typeof LIST_UPDATED_SORT_ATTRIBUTES = 'lastChanged',
+): string {
+  return `
 (function () {
-  var table = document.querySelector('#list-updated-table');
+  var table = document.querySelector('#${tableId}');
   if (!table) return;
   var tbody = table.querySelector('tbody');
   if (!tbody) return;
   var rows = Array.prototype.slice.call(tbody.rows);
-  var key = table.getAttribute('data-default-sort') || 'lastChanged';
+  var key = table.getAttribute('data-default-sort') || ${JSON.stringify(defaultSort)};
   var dir = 'desc';
   var dataAttrs = ${JSON.stringify(LIST_UPDATED_SORT_ATTRIBUTES)};
   function value(row, field) {
@@ -4012,6 +5179,10 @@ export const LIST_UPDATED_SORT_SCRIPT = `
   refresh();
 })();
 `.trim();
+}
+
+export const LIST_UPDATED_SORT_SCRIPT = buildListUpdatedSortScript('list-updated-table', 'lastChanged');
+export const LIST_MOST_CHANGES_SORT_SCRIPT = buildListUpdatedSortScript('list-most-changes-table', 'numChanged');
 
 // Same columns as the updated-lists table from Changes onward; the first two
 // columns carry sitemap/verification dates instead of the change ledger date.
@@ -4160,7 +5331,7 @@ const LIST_CREATOR_SORT_SCRIPT = `
   var tbody = table.querySelector('tbody');
   if (!tbody) return;
   var rows = Array.prototype.slice.call(tbody.rows);
-  var key = 'lists';
+  var key = table.getAttribute('data-default-sort') || 'lists';
   var dir = 'desc';
   function value(row, field) {
     var raw = row.getAttribute('data-' + field);
@@ -4203,7 +5374,10 @@ const LIST_CREATOR_SORT_SCRIPT = `
 })();
 `.trim();
 
-export function renderListCreatorTable(creators: ListCreatorRow[]): string {
+export function renderListCreatorTable(
+  creators: ListCreatorRow[],
+  sortBy: ListCreatorSortField = 'lists',
+): string {
   if (creators.length === 0) return '<p>No list creators matched this report.</p>';
 
   const sortableHead = (field: string, label: string): string =>
@@ -4224,7 +5398,7 @@ export function renderListCreatorTable(creators: ListCreatorRow[]): string {
     .join('\n');
 
   return [
-    '<table id="list-creators">',
+    `<table id="list-creators" data-default-sort="${sortBy}">`,
     `<thead><tr><th class="num">#</th><th>Creator</th>${sortableHead('lists', 'Lists created')}${sortableHead('books', 'Books')}${sortableHead('voters', 'Voters')}${sortableHead('likes', 'Likes')}</tr></thead>`,
     '<tbody>',
     body,
@@ -4254,6 +5428,76 @@ export function renderGenreStatsTable(rows: GenreStatRow[], sortBy: GenreSortFie
   return [
     `<table id="genre-stats" data-default-sort="${sortBy}">`,
     `<thead><tr><th class="num">#</th><th>Genre</th>${head}</tr></thead>`,
+    '<tbody>',
+    body,
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
+export function selectGenreYears(
+  counts: ReadonlyMap<number, number>,
+  minWorks: number = GENRE_BY_YEAR_MIN_WORKS,
+): number[] {
+  return [...counts.entries()]
+    .filter(([, works]) => works >= minWorks)
+    .map(([year]) => year)
+    .sort((a, b) => a - b);
+}
+
+// The table's columns are the overall top genres across every published year,
+// so a reader can compare the same genres year by year. Each year row shows its
+// own ranking; a genre missing from a row simply did not appear that year.
+export function selectTopGenresAcrossYears(
+  rows: GenreYearRow[],
+  limit: number = GENRE_BY_YEAR_TOP_GENRES,
+): GenreStatRow[] {
+  const totals = new Map<string, GenreStatRow>();
+  for (const row of rows) {
+    for (const stat of row.genres.values()) {
+      let total = totals.get(stat.name);
+      if (!total) {
+        total = { ...stat, books: 0, points: 0, ratings: 0, weightedRatings: 0 };
+        totals.set(stat.name, total);
+      }
+      total.books += stat.books;
+      total.points += stat.points;
+      total.ratings += stat.ratings;
+      total.weightedRatings += stat.weightedRatings;
+    }
+  }
+  return sortGenreStats([...totals.values()], 'points').slice(0, limit);
+}
+
+export function renderGenreYearTable(
+  rows: GenreYearRow[],
+  years: readonly number[],
+  topGenres: readonly GenreStatRow[],
+): string {
+  if (rows.length === 0 || topGenres.length === 0) return '<p>No genre-year data matched this report.</p>';
+
+  const byYear = new Map(rows.map((row) => [row.year, row]));
+  const head = topGenres
+    .map((genre) => {
+      const href = `https://www.goodreads.com/genres/${encodeURIComponent(genre.slug)}`;
+      return `<th class="num"><a href="${href}" target="_blank" rel="noopener noreferrer">${escapeHtml(genre.name)}</a></th>`;
+    })
+    .join('');
+  const body = years
+    .map((year) => {
+      const row = byYear.get(year);
+      const cells = topGenres.map((genre) => {
+        const stat = row?.genres.get(genre.name);
+        if (!stat) return '<td class="num">—</td>';
+        return `<td class="num">${formatCount(stat.points)}</td>`;
+      });
+      return `<tr data-year="${year}" data-works="${row?.works ?? 0}"><th scope="row" class="num">${year}</th>${cells.join('')}</tr>`;
+    })
+    .join('\n');
+
+  return [
+    '<table id="genre-by-year">',
+    `<thead><tr><th class="num">Year</th>${head}</tr></thead>`,
     '<tbody>',
     body,
     '</tbody>',
@@ -4432,6 +5676,13 @@ export function loadListTagRows(limit: number): ListTagCount[] {
        LIMIT @limit`,
     )
     .all({ limit }) as ListTagCount[];
+}
+
+export function countListTags(): number {
+  const row = getDb()
+    .prepare('SELECT COUNT(DISTINCT tag_name) AS c FROM list_tags')
+    .get() as { c: number };
+  return Number(row.c);
 }
 
 export function loadListTagNameSet(): Set<string> {
@@ -4737,6 +5988,8 @@ export interface TagBookRow {
   title: string;
   author: string;
   authorId: string;
+  // First genre from books.genres, linked like the year reports' Genre column.
+  genre: string;
   ratings: number;
   avgRating: number | null;
   // tag_books.shelved for this tag: how many times Goodreads showed the book
@@ -4754,7 +6007,7 @@ export function loadTagBookReports(
   const byTag = new Map<string, TagBookRow[]>();
   const select = db.prepare(
     `SELECT b.id AS id, b.title AS title, b.author AS author, b.author_id AS authorId,
-            b.ratings AS ratings, b.avg_rating AS avgRating, tb.shelved AS shelved
+            b.genres AS genres, b.ratings AS ratings, b.avg_rating AS avgRating, tb.shelved AS shelved
      FROM tag_books tb
      JOIN books b ON b.id = tb.book_id
      WHERE tb.tag_name = ?
@@ -4762,12 +6015,16 @@ export function loadTagBookReports(
      LIMIT ?`,
   );
   for (const tag of tags) {
-    const rows = select.all(tag, limit) as (Omit<TagBookRow, 'shelved'> & { shelved: number | null })[];
+    const rows = select.all(tag, limit) as (Omit<TagBookRow, 'genre' | 'shelved'> & {
+      genres: string | null;
+      shelved: number | null;
+    })[];
     const books: TagBookRow[] = rows.map((row) => ({
       id: String(row.id),
       title: row.title ?? '',
       author: row.author ?? '',
       authorId: row.authorId ?? '',
+      genre: firstGenre(row.genres),
       ratings: Number(row.ratings) || 0,
       avgRating: row.avgRating == null ? null : Number(row.avgRating),
       shelved: Number(row.shelved) || 0,
@@ -4798,6 +6055,7 @@ export function loadTagBookReportsByTagCount(
                 b.title AS title,
                 b.author AS author,
                 b.author_id AS authorId,
+                b.genres AS genres,
                 b.ratings AS ratings,
                 b.avg_rating AS avgRating,
                 t.shelved AS shelved,
@@ -4810,12 +6068,12 @@ export function loadTagBookReportsByTagCount(
          JOIN books b ON b.id = t.book_id
          WHERE t.tag_name IN (${holes})
        )
-       SELECT tagName, id, title, author, authorId, ratings, avgRating, shelved
+       SELECT tagName, id, title, author, authorId, genres, ratings, avgRating, shelved
        FROM ranked
        WHERE rn <= ?
        ORDER BY tagName ASC, rn ASC`,
     )
-    .all(...tags, limit) as (TagBookRow & { tagName: string })[];
+    .all(...tags, limit) as (Omit<TagBookRow, 'genre'> & { tagName: string; genres: string | null })[];
 
   for (const row of rows) {
     const books = byTag.get(row.tagName) ?? [];
@@ -4824,6 +6082,7 @@ export function loadTagBookReportsByTagCount(
       title: row.title ?? '',
       author: row.author ?? '',
       authorId: row.authorId ?? '',
+      genre: firstGenre(row.genres),
       ratings: Number(row.ratings) || 0,
       avgRating: row.avgRating == null ? null : Number(row.avgRating),
       shelved: Number(row.shelved) || 0,
@@ -4868,13 +6127,13 @@ export function renderTagBookTable(books: TagBookRow[], ranking: TagBookRanking 
       const avg = book.avgRating === null ? '—' : book.avgRating.toFixed(2);
       return `<tr data-book-id="${escapeHtml(book.id)}" data-ratings="${book.ratings}" data-avg-rating="${
         book.avgRating === null ? '' : book.avgRating.toFixed(2)
-      }" data-shelved="${book.shelved}"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td><td class="num">${formatCount(book.ratings)}</td><td class="num">${avg}</td><td class="num">${formatCount(book.shelved)}</td></tr>`;
+      }" data-shelved="${book.shelved}"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td><td>${renderGenreLink(book.genre)}</td><td class="num">${formatCount(book.ratings)}</td><td class="num">${avg}</td><td class="num">${formatCount(book.shelved)}</td></tr>`;
     })
     .join('\n');
 
   return [
     `<table id="tag-books-table" data-default-sort="${ranking === 'tagCount' ? 'shelved' : 'ratings'}">`,
-    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th>${sortableHead('ratings', 'Ratings')}${sortableHead('avgRating', 'Avg rating')}${sortableHead('shelved', 'Shelved')}</tr></thead>`,
+    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th><th>Genre</th>${sortableHead('ratings', 'Ratings')}${sortableHead('avgRating', 'Avg rating')}${sortableHead('shelved', 'Shelved')}</tr></thead>`,
     '<tbody>',
     rows,
     '</tbody>',
@@ -4953,19 +6212,33 @@ export function renderAuthorTopBookHistogram(data: AuthorTopBookHistogramData): 
 // Highest Rated by Year rendering
 // ---------------------------------------------------------------------------
 
-function renderYearTableBody(books: YearBook[], intro: string, ordered: YearBook[]): string {
+export type YearBookSortField = 'avgRating' | 'ratings';
+
+export const YEAR_BOOK_SORT_ATTRIBUTES: Record<YearBookSortField, string> = {
+  avgRating: 'avg-rating',
+  ratings: 'ratings',
+};
+
+function renderYearTableBody(
+  books: YearBook[],
+  intro: string,
+  ordered: YearBook[],
+  defaultSort: YearBookSortField,
+): string {
   if (books.length === 0) return `${intro}\n<p>No books matched this report.</p>`;
 
+  const sortableHead = (field: YearBookSortField, label: string): string =>
+    `<th class="num${field === defaultSort ? ' rank-metric' : ''}"><button type="button" class="sort-btn" data-sort="${field}">${escapeHtml(label)} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
   const rows = ordered.map((book, index) => {
     const title = escapeHtml(book.title || book.id);
     const href = `https://www.goodreads.com/book/show/${encodeURIComponent(book.id)}`;
     const author = renderAuthorLink(book.author, book.authorId);
-    return `<tr><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td><td class="num">${book.avgRating.toFixed(2)}</td><td class="num">${formatCount(book.ratings)}</td></tr>`;
+    return `<tr data-book-id="${escapeHtml(book.id)}" data-ratings="${book.ratings}" data-avg-rating="${book.avgRating.toFixed(2)}"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td><td>${renderGenreLink(book.genre)}</td><td class="num">${book.avgRating.toFixed(2)}</td><td class="num">${formatCount(book.ratings)}</td></tr>`;
   });
   return [
     intro,
-    '<table>',
-    '<thead><tr><th class="num">#</th><th>Title</th><th>Author</th><th class="num">Avg rating</th><th class="num"># ratings</th></tr></thead>',
+    `<table id="year-books-table" data-default-sort="${defaultSort}">`,
+    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th><th>Genre</th>${sortableHead('avgRating', 'Avg rating')}${sortableHead('ratings', '# ratings')}</tr></thead>`,
     '<tbody>',
     rows.join('\n'),
     '</tbody>',
@@ -4980,14 +6253,82 @@ function yearBrowseLinks(year: number): string {
   return `Browse the <a href="${listTagHref}" target="_blank" rel="noopener noreferrer">list tag for ${year}</a>, <a href="${shelfTagHref}" target="_blank" rel="noopener noreferrer">shelf tag for ${year}</a>, and <a href="${popularHref}" target="_blank" rel="noopener noreferrer">most popular books for ${year}</a>.`;
 }
 
-export function renderYearTable(books: YearBook[], year: number): string {
-  const intro = `<p>Books published in ${year} with at least ${formatCount(YEAR_MIN_RATINGS)} ratings, excluding flagged books. One edition per work (highest-ratings edition kept). ${yearBrowseLinks(year)}</p>`;
-  return renderYearTableBody(books, intro, [...books].sort((a, b) => compareYearWorstFirst(b, a)));
+export const YEAR_BOOK_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#year-books-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'avgRating';
+  var dir = 'desc';
+  var dataAttrs = ${JSON.stringify(YEAR_BOOK_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    return raw === null || raw === '' ? null : Number(raw);
+  }
+  function bookId(row) { return Number(row.getAttribute('data-book-id')) || 0; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field;
+    dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field);
+      var bv = value(b, field);
+      if (av === null && bv !== null) return 1;
+      if (bv === null && av !== null) return -1;
+      if (av !== null && bv !== null && av !== bv) {
+        return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      }
+      return bookId(a) - bookId(b);
+    });
+    rows.forEach(function (row) { tbody.appendChild(row); });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      apply(field, field === key && dir === 'desc' ? 'asc' : 'desc');
+    });
+  });
+  refresh();
+})();
+`.trim();
+
+export function renderYearTable(
+  books: YearBook[],
+  year: number,
+  yearCount: number,
+  totalCount: number,
+  minRatingsCount: number,
+): string {
+  const workWord = (count: number): string => (count === 1 ? 'work' : 'works');
+  const countLine = `<p>${formatCount(yearCount)} ${workWord(yearCount)} in ${year} out of ${formatCount(totalCount)} English-language ${workWord(totalCount)} in scope. ${formatCount(minRatingsCount)} ${workWord(minRatingsCount)} in ${year} have at least ${formatCount(YEAR_MIN_RATINGS)} ratings.</p>`;
+  const intro = `${countLine}<p>Books published in ${year} with at least ${formatCount(YEAR_MIN_RATINGS)} ratings, excluding flagged books. One edition per work (highest-ratings edition kept). ${yearBrowseLinks(year)} Click a column heading to sort.</p>`;
+  return renderYearTableBody(books, intro, [...books].sort((a, b) => compareYearWorstFirst(b, a)), 'avgRating');
 }
 
-export function renderTopRatedYearTable(books: YearBook[], year: number): string {
-  const intro = `<p>English-language works published in ${year}, ordered by number of ratings (most rated first), top ${formatCount(YEAR_REPORT_LIMIT)}. No minimum ratings requirement. One edition per work (highest-ratings edition kept). ${yearBrowseLinks(year)}</p>`;
-  return renderYearTableBody(books, intro, [...books].sort((a, b) => compareTopRatedYearWorstFirst(b, a)));
+export function renderTopRatedYearTable(
+  books: YearBook[],
+  year: number,
+  yearCount: number,
+  totalCount: number,
+): string {
+  const workWord = (count: number): string => (count === 1 ? 'work' : 'works');
+  const countLine = `<p>${formatCount(yearCount)} ${workWord(yearCount)} in ${year} out of ${formatCount(totalCount)} English-language ${workWord(totalCount)} in scope.</p>`;
+  const intro = `${countLine}<p>English-language works published in ${year}, ordered by number of ratings (most rated first), top ${formatCount(YEAR_REPORT_LIMIT)}. No minimum ratings requirement. One edition per work (highest-ratings edition kept). ${yearBrowseLinks(year)} Click a column heading to sort.</p>`;
+  return renderYearTableBody(
+    books,
+    intro,
+    [...books].sort((a, b) => compareTopRatedYearWorstFirst(b, a)),
+    'ratings',
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -5099,38 +6440,459 @@ function pageCountBucketIndex(pages: number, buckets: PageCountBucket[]): number
   return buckets.length - 1;
 }
 
-export function renderPageCountPage(frequency: Map<number, number>): string {
-  let total = 0;
-  let maxPages = 0;
-  for (const [pages, count] of frequency) {
-    total += count;
-    if (pages > maxPages) maxPages = pages;
+type PageFrequencyEntry = [pages: number, count: number];
+
+export interface PageCountStats {
+  min: number;
+  max: number;
+  mean: number;
+  median: number;
+  mode: number;
+  modeCount: number;
+  modeTies: number;
+  total: number;
+}
+
+function pageFrequencyEntries(frequency: Map<number, number>): PageFrequencyEntry[] {
+  return [...frequency.entries()]
+    .filter(([pages, count]) => Number.isFinite(pages) && pages >= 0 && Number.isFinite(count) && count > 0)
+    .sort(([a], [b]) => a - b);
+}
+
+function pageCountStatsFromEntries(entries: PageFrequencyEntry[], total: number): PageCountStats | null {
+  if (total <= 0 || entries.length === 0) return null;
+
+  let weightedSum = 0;
+  let modeCount = 0;
+  let modeTies = 0;
+  for (const [pages, count] of entries) {
+    weightedSum += pages * count;
+    if (count > modeCount) {
+      modeCount = count;
+      modeTies = 1;
+    } else if (count === modeCount) {
+      modeTies++;
+    }
   }
+
+  // Weighted median: for an even book count, average the two middle books.
+  const lowerPosition = Math.floor((total + 1) / 2);
+  const upperPosition = Math.floor(total / 2) + 1;
+  let seen = 0;
+  let lowerValue: number | null = null;
+  let upperValue: number | null = null;
+  for (const [pages, count] of entries) {
+    seen += count;
+    if (lowerValue === null && seen >= lowerPosition) lowerValue = pages;
+    if (upperValue === null && seen >= upperPosition) upperValue = pages;
+    if (lowerValue !== null && upperValue !== null) break;
+  }
+
+  return {
+    min: entries[0][0],
+    max: entries[entries.length - 1][0],
+    mean: weightedSum / total,
+    median: ((lowerValue ?? entries[0][0]) + (upperValue ?? entries[0][0])) / 2,
+    // Entries are page-sorted, so ties resolve to the fewest pages.
+    mode: entries.find(([, count]) => count === modeCount)?.[0] ?? entries[0][0],
+    modeCount,
+    modeTies,
+    total,
+  };
+}
+
+export function computePageCountStats(frequency: Map<number, number>): PageCountStats | null {
+  const entries = pageFrequencyEntries(frequency);
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+  return pageCountStatsFromEntries(entries, total);
+}
+
+function formatStatValue(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return rounded.toLocaleString('en-US', { maximumFractionDigits: 1 });
+}
+
+function pageUnit(value: number): string {
+  return value === 1 ? 'page' : 'pages';
+}
+
+export function renderPageCountPage(frequency: Map<number, number>): string {
+  const entries = pageFrequencyEntries(frequency);
+  const total = entries.reduce((sum, [, count]) => sum + count, 0);
+  const maxPages = entries.length > 0 ? entries[entries.length - 1][0] : 0;
 
   const buckets = buildPageCountBuckets(maxPages);
   const counts = buckets.map(() => 0);
-  for (const [pages, count] of frequency) {
-    if (pages < 0) continue;
-    counts[pageCountBucketIndex(pages, buckets)] += count;
+  // A bucket holding exactly one book can name that book's exact page count
+  // instead of a range it does not actually use.
+  const solePages = buckets.map(() => null as number | null);
+  for (const [pages, count] of entries) {
+    const index = pageCountBucketIndex(pages, buckets);
+    counts[index] += count;
+    solePages[index] = count === 1 && counts[index] === 1 ? pages : null;
   }
 
   const rows = buckets.flatMap((bucket, index) => {
     const count = counts[index];
     if (count === 0) return [];
+    const label = count === 1 && solePages[index] !== null ? formatCount(solePages[index]!) : bucket.label;
     const share = total > 0 ? ((count / total) * 100).toFixed(1) : '0.0';
-    return [`<tr><td>${escapeHtml(bucket.label)}</td><td class="num">${formatCount(count)}</td><td class="num">${share}%</td></tr>`];
+    return [`<tr><td>${escapeHtml(label)}</td><td class="num">${formatCount(count)}</td><td class="num">${share}%</td></tr>`];
   });
 
+  const stats = pageCountStatsFromEntries(entries, total);
+  const statsLine = stats
+    ? `<p class="note"><strong>Min:</strong> ${formatCount(stats.min)} ${pageUnit(stats.min)} · <strong>Max:</strong> ${formatCount(stats.max)} ${pageUnit(stats.max)} · <strong>Mean:</strong> ${formatStatValue(stats.mean)} ${pageUnit(stats.mean)} · <strong>Median:</strong> ${formatStatValue(stats.median)} ${pageUnit(stats.median)} · <strong>Mode:</strong> ${formatCount(stats.mode)} ${pageUnit(stats.mode)} (${formatCount(stats.modeCount)} ${stats.modeCount === 1 ? 'work' : 'works'}${stats.modeTies > 1 ? `; ${formatCount(stats.modeTies)} page counts tied` : ''})</p>`
+    : '';
+
   return [
-    `<p>Based on ${formatCount(total)} books with a page count.</p>`,
+    `<p>Based on ${formatCount(total)} English ${total === 1 ? 'work' : 'works'} with a page count.</p>`,
+    ...(statsLine ? [statsLine] : []),
     '<table>',
-    '<thead><tr><th>Pages</th><th class="num">Books</th><th class="num">Share</th></tr></thead>',
+    '<thead><tr><th>Pages</th><th class="num">Works</th><th class="num">Share</th></tr></thead>',
     '<tbody>',
     rows.join('\n'),
     '</tbody>',
     '</table>',
   ].join('\n');
 }
+
+export type LongestWorkSortField = 'pages' | 'ratings' | 'avgRating';
+
+export const LONGEST_WORK_SORT_ATTRIBUTES: Record<LongestWorkSortField, string> = {
+  pages: 'pages',
+  ratings: 'ratings',
+  avgRating: 'avg-rating',
+};
+
+export function renderLongestWorksTable(works: LongestWorkRow[]): string {
+  if (works.length === 0) return '<p>No works matched this report.</p>';
+
+  const byId = (a: LongestWorkRow, b: LongestWorkRow): number =>
+    (Number(a.id) || 0) - (Number(b.id) || 0) || a.id.localeCompare(b.id);
+  const ordered = [...works].sort((a, b) => b.pages - a.pages || b.ratings - a.ratings || byId(a, b));
+  const sortableHead = (field: LongestWorkSortField, label: string): string =>
+    `<th class="num"><button type="button" class="sort-btn" data-sort="${field}">${escapeHtml(label)} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
+  const rows = ordered
+    .map((work, index) => {
+      const title = escapeHtml(work.title || work.id);
+      const href = `https://www.goodreads.com/book/show/${encodeURIComponent(work.id)}`;
+      const author = renderAuthorLink(work.author, work.authorId);
+      const avg = work.avgRating === null ? '—' : work.avgRating.toFixed(2);
+      return `<tr data-book-id="${escapeHtml(work.id)}" data-pages="${work.pages}" data-ratings="${work.ratings}" data-avg-rating="${
+        work.avgRating === null ? '' : work.avgRating.toFixed(2)
+      }"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td><td>${renderGenreLink(work.genre)}</td><td class="num">${formatCount(work.pages)}</td><td class="num">${formatCount(work.ratings)}</td><td class="num">${avg}</td></tr>`;
+    })
+    .join('\n');
+
+  return [
+    '<table id="longest-works-table" data-default-sort="pages">',
+    `<thead><tr><th class="num">#</th><th>Title</th><th>Author</th><th>Genre</th>${sortableHead('pages', 'Pages')}${sortableHead('ratings', 'Ratings')}${sortableHead('avgRating', 'Avg rating')}</tr></thead>`,
+    '<tbody>',
+    rows,
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
+export function renderLongestWorksPage(works: LongestWorkRow[], totalWithPages: number): string {
+  const countLabel = totalWithPages === 1 ? 'work has' : 'works have';
+  return [
+    `<p>Top ${formatCount(LONGEST_WORKS_REPORT_LIMIT)} English works by page count. Each work is represented by its most-rated English edition — the same representative edition the Works (English) reports use — and ranked by that edition's page count. ${formatCount(totalWithPages)} English ${countLabel} a page count. Click a column heading to sort.</p>`,
+    renderLongestWorksTable(works),
+  ].join('\n');
+}
+
+const RECENTLY_DISCOVERED_SORT_ATTRIBUTES = {
+  'first-seen': 'first-seen',
+  ratings: 'ratings',
+  'avg-rating': 'avg-rating',
+} as const;
+
+type RecentlyDiscoveredSortField = keyof typeof RECENTLY_DISCOVERED_SORT_ATTRIBUTES;
+
+export function renderRecentlyDiscoveredTable(rows: RecentlyDiscoveredRow[], scopeId: BookScopeId): string {
+  if (rows.length === 0) return '<p>No books matched this report.</p>';
+  const isWorkIdScope = scopeId === 'work-id';
+  const showWorkId = scopeId !== 'book-id';
+  const discoveredLabel = isWorkIdScope ? 'Work discovered' : 'First seen';
+  const sortableHead = (field: RecentlyDiscoveredSortField, label: string): string =>
+    `<th class="num"><button type="button" class="sort-btn" data-sort="${field}">${escapeHtml(label)} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
+  const header = [
+    '<th class="num">#</th>',
+    '<th>Title</th>',
+    '<th>Author</th>',
+    ...(showWorkId ? ['<th>Work ID</th>'] : []),
+    sortableHead('first-seen', discoveredLabel),
+    ...(isWorkIdScope ? ['<th class="num">Book rows</th>'] : []),
+    sortableHead('ratings', 'Ratings'),
+    sortableHead('avg-rating', 'Avg rating'),
+  ].join('');
+  const body = rows
+    .map((row, index) => {
+      const title = escapeHtml(row.title || row.id);
+      const href = `https://www.goodreads.com/book/show/${encodeURIComponent(row.id)}`;
+      const author = renderAuthorLink(row.author, row.authorId);
+      const workCell = showWorkId
+        ? `<td>${
+            row.workId
+              ? `<a href="https://www.goodreads.com/work/editions/${encodeURIComponent(row.workId)}" target="_blank" rel="noopener noreferrer">${escapeHtml(row.workId)}</a>`
+              : '—'
+          }</td>`
+        : '';
+      const bookRowsCell = isWorkIdScope ? `<td class="num">${formatCount(row.bookRows ?? 0)}</td>` : '';
+      const avg = row.avgRating === null ? '—' : row.avgRating.toFixed(2);
+      return `<tr data-book-id="${escapeHtml(row.id)}" data-first-seen="${escapeHtml(row.firstSeen)}" data-ratings="${row.ratings}" data-avg-rating="${
+        row.avgRating === null ? '' : row.avgRating.toFixed(2)
+      }"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${title}</a></td><td>${author}</td>${workCell}<td>${escapeHtml(row.firstSeen)}</td>${bookRowsCell}<td class="num">${formatCount(row.ratings)}</td><td class="num">${avg}</td></tr>`;
+    })
+    .join('\n');
+  return [
+    '<table id="recently-discovered-table" data-default-sort="first-seen" data-default-direction="desc">',
+    `<thead><tr>${header}</tr></thead>`,
+    '<tbody>',
+    body,
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
+export function renderRecentlyDiscoveredPage(
+  scope: BookScope,
+  rows: RecentlyDiscoveredRow[],
+  limit: number = RECENTLY_DISCOVERED_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+): string {
+  const isWorkIdScope = scope.id === 'work-id';
+  const intro = isWorkIdScope
+    ? `Top ${formatCount(Math.min(limit, rows.length))} work IDs by first discovery time, limited to works with at least ${formatCount(minRatings)} ratings. "Work discovered" is <code>MIN(books.first_seen)</code> across all book rows sharing the work ID; title/author/ratings come from the representative (or highest-rated) book row with at least ${formatCount(minRatings)} ratings. Click a column heading to sort.`
+    : `Top ${formatCount(Math.min(limit, rows.length))} ${scopeUnitLabel(scope.id)} with at least ${formatCount(minRatings)} ratings by <code>books.first_seen</code> (most recently discovered first). Click a column heading to sort.`;
+  return [`<p>${intro}</p>`, renderRecentlyDiscoveredTable(rows, scope.id)].join('\n');
+}
+
+export const RECENTLY_DISCOVERED_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#recently-discovered-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'first-seen';
+  var dir = table.getAttribute('data-default-direction') === 'asc' ? 'asc' : 'desc';
+  var dataAttrs = ${JSON.stringify(RECENTLY_DISCOVERED_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    if (raw === null || raw === '') return null;
+    if (field === 'first-seen') return raw;
+    return Number(raw);
+  }
+  function bookId(row) { return row.getAttribute('data-book-id') || ''; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field;
+    dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field);
+      var bv = value(b, field);
+      if (av === null && bv !== null) return 1;
+      if (bv === null && av !== null) return -1;
+      if (av !== null && bv !== null && av !== bv) {
+        if (typeof av === 'string' || typeof bv === 'string') {
+          return String(av).localeCompare(String(bv)) * (direction === 'asc' ? 1 : -1);
+        }
+        return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      }
+      return bookId(a).localeCompare(bookId(b));
+    });
+    rows.forEach(function (row, index) {
+      var first = row.querySelector('td');
+      if (first) first.textContent = String(index + 1);
+      tbody.appendChild(row);
+    });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      if (!field) return;
+      apply(field, field === key ? (dir === 'asc' ? 'desc' : 'asc') : (field === 'first-seen' ? 'desc' : 'desc'));
+    });
+  });
+  refresh();
+})();
+`;
+
+const RECENTLY_DISCOVERED_AUTHORS_SORT_ATTRIBUTES = {
+  'first-seen': 'first-seen',
+  'num-ratings': 'num-ratings',
+  'num-reviews': 'num-reviews',
+  'num-shelves': 'num-shelves',
+  'avg-rating': 'avg-rating',
+} as const;
+
+type RecentlyDiscoveredAuthorSortField = keyof typeof RECENTLY_DISCOVERED_AUTHORS_SORT_ATTRIBUTES;
+
+export function renderRecentlyDiscoveredAuthorsTable(rows: RecentlyDiscoveredAuthorRow[]): string {
+  if (rows.length === 0) return '<p>No authors matched this report.</p>';
+  const sortableHead = (field: RecentlyDiscoveredAuthorSortField, label: string): string =>
+    `<th class="num"><button type="button" class="sort-btn" data-sort="${field}">${escapeHtml(label)} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
+  const header = [
+    '<th class="num">#</th>',
+    '<th>Author</th>',
+    sortableHead('first-seen', 'First seen'),
+    sortableHead('num-ratings', 'Ratings'),
+    sortableHead('num-reviews', 'Reviews'),
+    sortableHead('num-shelves', 'Shelves'),
+    sortableHead('avg-rating', 'Avg rating'),
+  ].join('');
+  const body = rows
+    .map((row, index) => {
+      const name = escapeHtml(row.name || row.id);
+      const href = `https://www.goodreads.com/author/show/${encodeURIComponent(row.id)}`;
+      const avg = row.avgRating === null ? '—' : row.avgRating.toFixed(2);
+      return `<tr data-author-id="${escapeHtml(row.id)}" data-first-seen="${escapeHtml(row.firstSeen)}" data-num-ratings="${row.numRatings}" data-num-reviews="${row.numReviews}" data-num-shelves="${row.numShelves}" data-avg-rating="${
+        row.avgRating === null ? '' : row.avgRating.toFixed(2)
+      }"><td class="num">${index + 1}</td><td><a href="${href}" target="_blank" rel="noopener noreferrer">${name}</a></td><td>${escapeHtml(row.firstSeen)}</td><td class="num">${formatCount(row.numRatings)}</td><td class="num">${formatCount(row.numReviews)}</td><td class="num">${formatCount(row.numShelves)}</td><td class="num">${avg}</td></tr>`;
+    })
+    .join('\n');
+  return [
+    '<table id="recently-discovered-authors-table" data-default-sort="first-seen" data-default-direction="desc">',
+    `<thead><tr>${header}</tr></thead>`,
+    '<tbody>',
+    body,
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
+export function renderRecentlyDiscoveredAuthorsPage(
+  rows: RecentlyDiscoveredAuthorRow[],
+  limit: number = RECENTLY_DISCOVERED_AUTHORS_LIMIT,
+  minRatings: number = RECENTLY_DISCOVERED_AUTHORS_MIN_RATINGS,
+  maxRatings: number | null = null,
+): string {
+  const ratingRange =
+    maxRatings === null
+      ? `at least ${formatCount(minRatings)} ratings`
+      : `${formatCount(minRatings)}–${formatCount(maxRatings)} ratings`;
+  return [
+    `<p>Top ${formatCount(Math.min(limit, rows.length))} authors with ${ratingRange} by <code>authors.first_seen</code> (most recently discovered first). Click a column heading to sort.</p>`,
+    '<p class="note">Caveat: <code>first_seen</code> did not exist from the start. Older authors were backfilled with <code>last_seen - 1 day</code>, so arrivals before live stamping began are synthetic proxies, not real discovery times.</p>',
+    renderRecentlyDiscoveredAuthorsTable(rows),
+  ].join('\n');
+}
+
+export const RECENTLY_DISCOVERED_AUTHORS_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#recently-discovered-authors-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'first-seen';
+  var dir = table.getAttribute('data-default-direction') === 'asc' ? 'asc' : 'desc';
+  var dataAttrs = ${JSON.stringify(RECENTLY_DISCOVERED_AUTHORS_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    if (raw === null || raw === '') return null;
+    if (field === 'first-seen') return raw;
+    return Number(raw);
+  }
+  function authorId(row) { return row.getAttribute('data-author-id') || ''; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field;
+    dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field);
+      var bv = value(b, field);
+      if (av === null && bv !== null) return 1;
+      if (bv === null && av !== null) return -1;
+      if (av !== null && bv !== null && av !== bv) {
+        if (typeof av === 'string' || typeof bv === 'string') {
+          return String(av).localeCompare(String(bv)) * (direction === 'asc' ? 1 : -1);
+        }
+        return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      }
+      return authorId(a).localeCompare(authorId(b));
+    });
+    rows.forEach(function (row, index) {
+      var first = row.querySelector('td');
+      if (first) first.textContent = String(index + 1);
+      tbody.appendChild(row);
+    });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      if (!field) return;
+      apply(field, field === key ? (dir === 'asc' ? 'desc' : 'asc') : (field === 'first-seen' ? 'desc' : 'desc'));
+    });
+  });
+  refresh();
+})();
+`;
+
+export const LONGEST_WORK_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#longest-works-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'pages';
+  var dir = 'desc';
+  var dataAttrs = ${JSON.stringify(LONGEST_WORK_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    return raw === null || raw === '' ? null : Number(raw);
+  }
+  function bookId(row) { return row.getAttribute('data-book-id') || ''; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field;
+    dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field);
+      var bv = value(b, field);
+      if (av === null && bv !== null) return 1;
+      if (bv === null && av !== null) return -1;
+      if (av !== null && bv !== null && av !== bv) {
+        return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      }
+      return bookId(a).localeCompare(bookId(b));
+    });
+    rows.forEach(function (row) { tbody.appendChild(row); });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      apply(field, field === key && dir === 'desc' ? 'asc' : 'desc');
+    });
+  });
+  refresh();
+})();
+`.trim();
 
 export function renderPublisherTable(publishers: RankedPublisher[], sortBy: 'books' | 'totalRatings', tagNames?: ReadonlySet<string>): string {
   if (publishers.length === 0) return '<p>No publishers matched this report.</p>';
@@ -5649,70 +7411,124 @@ export function renderOverallRatingsHistogram(
   ].join('\n');
 }
 
-export interface PublicationYearSummary {
-  years: { year: number; count: number }[];
-  unknown: number;
-  other: { label: string; count: number }[];
-  total: number;
+export interface PublicationYearCounts {
+  bookId: number;
+  hasWorkId: number;
+  works: number;
+  worksEn: number;
 }
 
-// HTML form of `summary-year`: every cached book grouped by the year parsed
-// from `published`, plus the command's Unknown/unparseable buckets. Streams a
-// narrow projection so the full books table is never materialized.
-export function buildPublicationYearSummary(
-  rows: Iterable<{ published: string | null }>,
-): PublicationYearSummary {
-  const yearCounts = new Map<number, number>();
-  const otherCounts = new Map<string, number>();
-  let unknown = 0;
-  let total = 0;
+export type BookPublicationYearTally = Omit<PublicationYearCounts, 'worksEn'>;
 
-  for (const row of rows) {
-    total++;
-    const year = getYear(row.published ?? '');
-    if (year !== null) {
-      yearCounts.set(year, (yearCounts.get(year) ?? 0) + 1);
-    } else if (!row.published || row.published === 'Unknown') {
-      unknown++;
-    } else {
-      otherCounts.set(row.published, (otherCounts.get(row.published) ?? 0) + 1);
+export interface PublicationYearSummary {
+  years: (PublicationYearCounts & { year: number })[];
+  unknown: PublicationYearCounts;
+  other: (PublicationYearCounts & { label: string })[];
+  total: PublicationYearCounts;
+}
+
+export function emptyPublicationYearCounts(): PublicationYearCounts {
+  return { bookId: 0, hasWorkId: 0, works: 0, worksEn: 0 };
+}
+
+function addPublicationYearCounts(target: PublicationYearCounts, source: PublicationYearCounts): void {
+  target.bookId += source.bookId;
+  target.hasWorkId += source.hasWorkId;
+  target.works += source.works;
+  target.worksEn += source.worksEn;
+}
+
+function publicationYearTarget(
+  published: string,
+  years: Map<number, PublicationYearCounts>,
+  unknown: PublicationYearCounts,
+  other: Map<string, PublicationYearCounts>,
+): PublicationYearCounts {
+  if (!published || published === 'Unknown') return unknown;
+  const year = getYear(published);
+  if (year !== null) {
+    let target = years.get(year);
+    if (!target) {
+      target = emptyPublicationYearCounts();
+      years.set(year, target);
     }
+    return target;
+  }
+  let target = other.get(published);
+  if (!target) {
+    target = emptyPublicationYearCounts();
+    other.set(published, target);
+  }
+  return target;
+}
+
+// HTML form of `summary-year`: every cached book and work grouped by the year
+// parsed from `published`, plus the command's Unknown/unparseable buckets. The
+// first three scope tallies come from the book scan; Works (English) comes from
+// the deduplicated English-work scan, so no extra full-table pass is needed.
+export function buildPublicationYearSummary(
+  bookTallies: Iterable<readonly [string, BookPublicationYearTally]>,
+  englishCounts: ReadonlyMap<string, number> = new Map(),
+): PublicationYearSummary {
+  const years = new Map<number, PublicationYearCounts>();
+  const unknown = emptyPublicationYearCounts();
+  const other = new Map<string, PublicationYearCounts>();
+  const total = emptyPublicationYearCounts();
+
+  for (const [published, tally] of bookTallies) {
+    const counts: PublicationYearCounts = { ...tally, worksEn: 0 };
+    addPublicationYearCounts(publicationYearTarget(published, years, unknown, other), counts);
+    addPublicationYearCounts(total, counts);
+  }
+  for (const [published, count] of englishCounts) {
+    if (count <= 0) continue;
+    const target = publicationYearTarget(published, years, unknown, other);
+    target.worksEn += count;
+    total.worksEn += count;
   }
 
   return {
-    years: [...yearCounts.entries()]
+    years: [...years.entries()]
       .sort((a, b) => a[0] - b[0])
-      .map(([year, count]) => ({ year, count })),
+      .map(([year, counts]) => ({ year, ...counts })),
     unknown,
-    other: [...otherCounts.entries()]
+    other: [...other.entries()]
       .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-      .map(([label, count]) => ({ label, count })),
+      .map(([label, counts]) => ({ label, ...counts })),
     total,
   };
 }
 
-export function loadPublicationYearSummary(): PublicationYearSummary {
-  return buildPublicationYearSummary(streamRows<{ published: string | null }>('SELECT published FROM books'));
+export function loadPublicationYearSummary(
+  bookTallies: ReadonlyMap<string, BookPublicationYearTally>,
+  englishCounts: ReadonlyMap<string, number>,
+): PublicationYearSummary {
+  return buildPublicationYearSummary(bookTallies, englishCounts);
 }
 
 export function renderPublicationYearsPage(summary: PublicationYearSummary): string {
+  const scopeCells = (counts: PublicationYearCounts): string =>
+    `<td class="num">${formatCount(counts.bookId)}</td>` +
+    `<td class="num group-start">${formatCount(counts.hasWorkId)}</td>` +
+    `<td class="num">${formatCount(counts.works)}</td>` +
+    `<td class="num group-start">${formatCount(counts.worksEn)}</td>`;
   const rows = summary.years.map(
-    (row) => `<tr><td class="num">${row.year}</td><td class="num">${formatCount(row.count)}</td></tr>`,
+    (row) => `<tr><td class="num">${row.year}</td>${scopeCells(row)}</tr>`,
   );
-  if (summary.unknown > 0) {
-    rows.push(`<tr class="muted"><td>Unknown</td><td class="num">${formatCount(summary.unknown)}</td></tr>`);
+  if (summary.unknown.bookId > 0 || summary.unknown.worksEn > 0) {
+    rows.push(`<tr class="muted"><td>Unknown</td>${scopeCells(summary.unknown)}</tr>`);
   }
   for (const row of summary.other) {
-    rows.push(`<tr class="muted"><td>${escapeHtml(row.label)}</td><td class="num">${formatCount(row.count)}</td></tr>`);
+    rows.push(`<tr class="muted"><td>${escapeHtml(row.label)}</td>${scopeCells(row)}</tr>`);
   }
 
   return [
-    '<p>Every cached book grouped by the year parsed from its <code>published</code> string — the HTML form of <code>summary-year</code>. Unparseable values are listed individually after the years.</p>',
+    '<p>Every cached book and work grouped by the year parsed from its <code>published</code> string — the HTML form of <code>summary-year</code>. Columns follow the same scopes as the other reports: <code>book_id</code>, <code>work_id</code> (has a work id), <code>works</code>, and Works (English). Unparseable values are listed individually after the years.</p>',
     '<table id="publication-years">',
-    '<thead><tr><th class="num">Year</th><th class="num">Books</th></tr></thead>',
+    '<thead><tr><th class="num">Year</th><th class="num">book_id</th><th class="num group-start">has a work id</th><th class="num">works</th><th class="num group-start">works (English)</th></tr></thead>',
     '<tbody>',
     rows.join('\n'),
-    `<tr class="total"><td>Total books in cache</td><td class="num">${formatCount(summary.total)}</td></tr>`,
+    `<tr class="total"><td>Total in cache</td>${scopeCells(summary.total)}</tr>`,
     '</tbody>',
     '</table>',
   ].join('\n');
@@ -5808,6 +7624,65 @@ export function renderAuthorsAddedPage(summary: AuthorArrivalSummary): string {
   ].join('\n');
 }
 
+export function renderAuthorIdBoundariesPage(result: {
+  yearBoundaries: Array<any>;
+  monthBoundaries: Array<any>;
+  minYear: number;
+  window: number;
+  threshold: number;
+  totalReadableWithProxy: number;
+}): string {
+  const renderRows = (rows: Array<any>) => rows.map((r) => {
+    const possible = r.possibleIds == null ? '—' : formatCount(r.possibleIds);
+    const inDb = r.inDb == null ? '—' : formatCount(r.inDb);
+    const readable = r.readableInDb == null ? '—' : formatCount(r.readableInDb);
+    const conf = `${(r.confidence * 100).toFixed(1)}%`;
+    const author = r.authorName ? `<a href="${escapeHtml(r.authorLink)}">${escapeHtml(r.authorName)}</a>` : '—';
+    const book = r.representativeTitle
+      ? `<a href="${escapeHtml(r.representativeBookLink)}">${escapeHtml(r.representativeTitle)}</a>`
+      : '—';
+    return [
+      '<tr>',
+      `<td>${escapeHtml(r.period)}</td>`,
+      `<td class="num">${formatCount(r.authorId)}</td>`,
+      `<td class="num">${possible}</td>`,
+      `<td class="num">${inDb}</td>`,
+      `<td class="num">${readable}</td>`,
+      `<td class="num">${conf}</td>`,
+      `<td>${escapeHtml(r.proxyMonthYear || '')}</td>`,
+      `<td>${author}</td>`,
+      `<td>${book}</td>`,
+      '</tr>',
+    ].join('');
+  }).join('\n');
+
+  const tableHead = '<thead><tr><th>Period</th><th class="num">Author ID boundary</th><th class="num">Possible IDs</th><th class="num">In DB</th><th class="num">Readable</th><th class="num">Window conf.</th><th>Proxy date</th><th>Author</th><th>Representative book</th></tr></thead>';
+
+  return [
+    `<p>Guessed Goodreads author-ID boundaries by year and month (proxy). For each period, boundary = 10th-percentile author_id among readable authors whose earliest publication date (>= ${formatCount(result.minYear)}) falls in that period; boundaries are forced monotonic increasing (author IDs only increase over time).</p>`,
+    '<ul class="notes">',
+    `<li>Readable authors with a proxy date: ${formatCount(result.totalReadableWithProxy)} (excluded: <code>author_scrape_failures</code> / unreadable IDs).</li>`,
+    `<li><strong>Possible IDs</strong> = next boundary author_id minus this boundary author_id. <strong>In DB</strong> = author rows in that ID range. <strong>Readable</strong> = in DB minus broken/unreadable.</li>`,
+    `<li><strong>Window conf.</strong> = share of the next ${formatCount(result.window)} readable authors around the boundary whose proxy period matches (noisy proxy signal; low values are expected).</li>`,
+    `<li>Proxy date is the author’s earliest cached book publication date (month blank if unknown). Not a true “author created on Goodreads” timestamp.</li>`,
+    '</ul>',
+    '<h2>Year boundaries</h2>',
+    '<table id="author-id-boundaries-year">',
+    tableHead,
+    '<tbody>',
+    renderRows(result.yearBoundaries),
+    '</tbody>',
+    '</table>',
+    '<h2>Year-month boundaries</h2>',
+    '<table id="author-id-boundaries-month">',
+    tableHead,
+    '<tbody>',
+    renderRows(result.monthBoundaries),
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
 const PAGE_CSS = `
 :root { --bg:#fff; --fg:#222; --muted:#666; --border:#e3e3e3; --accent:#0b6bcb; --sidebar:#f7f7f8; }
 * { box-sizing: border-box; }
@@ -5815,6 +7690,10 @@ body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,
 .layout { display:flex; min-height:100vh; }
 .sidebar { width:260px; flex:0 0 260px; background:var(--sidebar); border-right:1px solid var(--border); padding:16px; position:sticky; top:0; height:100vh; overflow:auto; }
 .sidebar .brand { font-weight:700; margin-bottom:16px; }
+.nav-stats { margin-bottom:16px; padding:10px 0; border-top:1px solid var(--border); border-bottom:1px solid var(--border); font-size:0.75rem; color:var(--muted); }
+.nav-stat { display:flex; justify-content:space-between; gap:8px; line-height:1.5; }
+.nav-stat-value { font-weight:600; font-variant-numeric:tabular-nums; color:var(--fg); }
+.nav-divider { border:0; border-top:1px solid var(--border); margin:16px 0; }
 .nav-section { margin-bottom:16px; }
 .nav-heading { font-size:0.72rem; text-transform:uppercase; letter-spacing:0.06em; color:var(--muted); margin-bottom:6px; }
 .nav-heading .soon { text-transform:none; letter-spacing:0; font-size:0.68rem; color:#aaa; }
@@ -5827,6 +7706,12 @@ body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,
 .sidebar li a { display:block; padding:4px 6px; border-radius:4px; color:var(--fg); text-decoration:none; font-size:0.88rem; }
 .sidebar li a:hover { background:#e9e9ec; }
 .sidebar li a.active { background:var(--accent); color:#fff; }
+.nav-inline, .nav-group { display:flex; flex-wrap:wrap; align-items:center; gap:2px 4px; }
+.nav-groups { display:flex; flex-direction:column; gap:4px; }
+.nav-group-label { min-width:0; color:var(--muted); font-size:0.72rem; white-space:nowrap; }
+.nav-inline a, .nav-group a { padding:2px 5px; border-radius:4px; color:var(--fg); text-decoration:none; font-size:0.78rem; font-variant-numeric:tabular-nums; }
+.nav-inline a:hover, .nav-group a:hover { background:#e9e9ec; }
+.nav-inline a.active, .nav-group a.active { background:var(--accent); color:#fff; }
 main { flex:1; padding:24px 32px; max-width:1200px; }
 h1 { margin-top:0; }
 h2 { margin-top:28px; }
@@ -5842,6 +7727,7 @@ h2 { margin-top:28px; }
 .prose ul, .prose ol { margin:0 0 16px; padding-left:22px; }
 .prose li { margin-bottom:6px; }
 .prose code { background:#f2f3f5; padding:1px 4px; border-radius:3px; font-size:0.9em; }
+.text-report { max-width:110ch; margin:0; padding:16px; background:#fafafa; border:1px solid var(--border); border-radius:6px; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:0.82rem; line-height:1.45; white-space:pre-wrap; overflow-wrap:anywhere; }
 .scope-toggle { margin:0 0 16px; font-size:0.88rem; color:var(--muted); }
 .scope-toggle strong { color:var(--fg); }
 table { border-collapse:collapse; width:100%; font-size:0.88rem; }
@@ -5860,11 +7746,22 @@ button:hover { background:#e9e9ec; }
 .rank-metric { font-weight:600; }
 .zero { color:var(--muted); }
 .sort-controls { margin:12px 0; }
-@media (max-width:720px) { .layout { display:block; } .sidebar { width:auto; height:auto; position:static; } main { padding:16px; } }
+@media (max-width:720px) {
+  .layout { display:block; }
+  .sidebar { width:auto; height:auto; position:static; }
+  .nav-section { margin-bottom:10px; border-bottom:1px solid var(--border); padding-bottom:6px; }
+  .nav-section > summary { padding:6px 0; }
+  .nav-inline a, .nav-group a { padding:6px 8px; background:#f4f4f4; }
+  .nav-inline a.active, .nav-group a.active { background:var(--accent); color:#fff; }
+  main { padding:16px; }
+}
 `.trim();
 
 export interface RenderPageOptions {
   title: string;
+  // Optional full <title> override. The H1 still uses `title`; this lets the
+  // home page pair the brand with its target phrases without a noisy H1.
+  headTitle?: string;
   nav: NavSection[];
   activeId: string | null;
   rootPrefix: string;
@@ -5886,7 +7783,7 @@ export interface RenderPageOptions {
 }
 
 export function renderPage(options: RenderPageOptions): string {
-  const { title, nav, activeId, rootPrefix, content, generatedAt, canonicalUrl, description, reportNoteHtml, datasetJsonLd, script } = options;
+  const { title, headTitle, nav, activeId, rootPrefix, content, generatedAt, canonicalUrl, description, reportNoteHtml, datasetJsonLd, script } = options;
   const scriptTag = script ? `\n<script>${script}</script>` : '';
   const canonicalTag = canonicalUrl
     ? `\n<link rel="canonical" href="${escapeHtml(canonicalUrl)}">`
@@ -5901,7 +7798,7 @@ export function renderPage(options: RenderPageOptions): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">${canonicalTag}${descriptionTag}${datasetTag}
-<title>${escapeHtml(title)} — Goodreads data</title>
+<title>${escapeHtml(headTitle ?? `${title} — Goodreads Zeitgeist`)}</title>
 <style>${PAGE_CSS}</style>
 </head>
 <body>
@@ -5912,7 +7809,8 @@ ${renderNav(nav, activeId, rootPrefix)}
 <p class="generated">Last generated: ${escapeHtml(formatGeneratedAt(generatedAt))}</p>${reportNoteTag}
 ${content}
 </main>
-</div>${scriptTag}
+</div>
+<script src="${escapeHtml(rootPrefix)}stats.js"></script>${scriptTag}
 </body>
 </html>
 `;
@@ -5930,23 +7828,71 @@ export function writeFileAtomic(filePath: string, content: string): void {
   fs.renameSync(tempPath, filePath);
 }
 
+// Apache/cPanel canonicalization rules live in the repo so the published site
+// gets the same redirect behavior on every regeneration.
+const HTACCESS_SOURCE = fileURLToPath(new URL('../.htaccess', import.meta.url));
+
+// Rewrite only when the bytes differ. A no-op rewrite bumps mtime, which makes
+// the HostPapa uploader send the file again even though nothing changed.
+function writeFileIfChanged(filePath: string, content: string): boolean {
+  if (fs.existsSync(filePath) && fs.readFileSync(filePath, 'utf8') === content) return false;
+  writeFileAtomic(filePath, content);
+  return true;
+}
+
 export async function runPublishSite(options: PublishOptions = {}): Promise<void> {
+  const sections = resolvePublishSections(options);
+  const fullPublish = sections.size === PUBLISH_SECTIONS.length;
   const outDir = path.resolve(options.out || 'publish');
+  if (sections.has('meta')) {
+    writeFileIfChanged(path.join(outDir, '.htaccess'), fs.readFileSync(HTACCESS_SOURCE, 'utf8'));
+  }
   const limit = resolvePositiveLimit(options.limit, DEFAULT_REPORT_LIMIT);
   const listLimit = resolvePositiveLimit(options.limit, LIST_REPORT_LIMIT);
   const nav = buildNav();
+  const navStats = collectNavStats();
+  // The sidebar counters are written once to stats.js instead of into every
+  // page, so a counter change no longer makes all 339 pages look modified.
+  writeFileIfChanged(path.join(outDir, 'stats.js'), renderNavStatsScript(navStats));
   const siteBaseUrl = resolveSiteBaseUrl(options.siteBaseUrl);
-  const sitemapUrls: string[] = [];
+  const creatorReportPages = creatorReportsAvailable() ? CREATOR_REPORTS : [];
+  const sitemapEntries: SitemapEntry[] = [];
+  if (!fullPublish) {
+    console.log(chalk.yellow(`   Selective publish: ${[...sections].join(', ')} (unselected pages/sitemap entries left stale)`));
+  }
 
   let written = 0;
+  let unchanged = 0;
+  const unchangedPages: string[] = [];
+  const publishStarted = Date.now();
+  let lastPhase = publishStarted;
+  const phaseMs = (): number => {
+    const now = Date.now();
+    const ms = now - lastPhase;
+    lastPhase = now;
+    return ms;
+  };
+  const fmtPhase = (ms: number): string => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
+  const markPhase = (): void => {
+    lastPhase = Date.now();
+  };
+  const logPhase = (msg: string): void => {
+    console.log(chalk.gray(`   ${msg} [${fmtPhase(phaseMs())}]`));
+  };
   // Write each page as soon as it is generated. The `Last generated` stamp is
   // taken at write time, so files that appear earlier carry earlier stamps.
   // Every page gets a self-referencing canonical, and the same URLs feed
   // sitemap.xml so Search Console has one complete discovery list.
   const writePage = (file: string, page: Omit<RenderPageOptions, 'generatedAt' | 'canonicalUrl' | 'description' | 'datasetJsonLd' | 'reportNoteHtml'> & { description?: string }): void => {
     const canonicalUrl = canonicalUrlForFile(file, outDir, siteBaseUrl);
-    const description = page.description ?? deriveDescription(page.content, page.title);
     const reportNoteHtml = renderReportNote(page.activeId, page.title);
+    // Report notes lead with a page-specific sentence, so they make stronger
+    // meta descriptions than the shared intro paragraphs. Fall back to the
+    // existing curated/derived description when a page has no note.
+    const description =
+      reportNoteDescription(page.activeId, page.title) ||
+      page.description ||
+      deriveDescription(page.content, page.title);
     const generatedAt = new Date().toISOString();
     const variables = datasetVariablesFor(page.activeId);
     const datasetJsonLd = variables.length
@@ -5960,553 +7906,850 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
           isRoot: page.activeId === 'overall',
         })
       : undefined;
-    writeFileAtomic(file, renderPage({
+    const html = renderPage({
       ...page,
       canonicalUrl,
       description,
       reportNoteHtml,
       datasetJsonLd,
       generatedAt,
-    }));
-    sitemapUrls.push(canonicalUrl);
+    });
+    // Preserve the previous page untouched when a re-publish produced no
+    // substantive changes. Keeping the old file (and its mtime) means the
+    // `Last generated` stamp stays truthful and the uploader can skip it.
+    const existingHtml = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+    const previousLastmod = existingHtml ? unchangedPageLastmod(existingHtml, html) : null;
+    if (previousLastmod) {
+      sitemapEntries.push({ url: canonicalUrl, lastmod: secondPrecision(previousLastmod) });
+      unchanged++;
+      unchangedPages.push(path.relative(outDir, file));
+      return;
+    }
+    writeFileAtomic(file, html);
+    sitemapEntries.push({ url: canonicalUrl, lastmod: secondPrecision(generatedAt) });
     written++;
   };
 
-  writePage(path.join(outDir, ABOUT_REPORT.href), {
-    title: ABOUT_REPORT.title,
-    nav,
-    activeId: ABOUT_REPORT.id,
-    rootPrefix: '',
-    content: renderAboutPage(loadAboutMarkdown()),
-  });
-  console.log(chalk.gray(`   ${ABOUT_REPORT.title}: rendered`));
-
-  writePage(path.join(outDir, CREATOR_REPORT.href), {
-    title: CREATOR_REPORT.title,
-    nav,
-    activeId: CREATOR_REPORT.id,
-    rootPrefix: '',
-    content: renderAboutPage(loadCreatorMarkdown()),
-  });
-  console.log(chalk.gray(`   ${CREATOR_REPORT.title}: rendered`));
-
-  for (const report of AUTHOR_REPORTS) {
-    const { authors } = selectAuthors(iterateAuthors(), {
-      sortBy: report.sortBy,
-      minRatings: String(report.minRatings),
-      limit: String(limit),
-      direction: report.direction,
-    });
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+  if (sections.has('meta')) {
+    writePage(path.join(outDir, ABOUT_REPORT.href), {
+      title: ABOUT_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: ABOUT_REPORT.id,
+      rootPrefix: '',
+      content: renderAboutPage(loadAboutMarkdown()),
+    });
+    logPhase(`${ABOUT_REPORT.title}: rendered`);
+
+    writePage(path.join(outDir, CREATOR_REPORT.href), {
+      title: CREATOR_REPORT.title,
+      nav,
+      activeId: CREATOR_REPORT.id,
+      rootPrefix: '',
+      content: renderAboutPage(loadCreatorMarkdown()),
+    });
+    logPhase(`${CREATOR_REPORT.title}: rendered`);
+  }
+
+  if (sections.has('creator')) {
+    const creatorReviewFilter = creatorReportPages.length > 0
+      ? options.reviewedFilter ?? await loadPersonalReviewFilter()
+      : { reviewedById: new Set<string>(), reviewedByTitleAuthor: new Set<string>() };
+    for (const report of creatorReportPages) {
+      let content: string;
+      let script: string | undefined;
+      if (report.id === 'creator/life-in-books') {
+        content = await renderLifeInBooksReport();
+      } else if (report.id === `creator/year-in-books-${YEAR_IN_BOOKS_YEAR}`) {
+        content = await renderYearInBooksReport(YEAR_IN_BOOKS_YEAR, options.yearInBooksRunner);
+      } else if (report.id === PERSONAL_UNREVIEWED_MOST_LISTS_REPORT.id) {
+        // Filter the published top-1000 list itself, rather than refilling the
+        // top 1000 after exclusion; this page is that report minus my reviews.
+        const sourceKind = 'most-lists-1000-plus-ratings';
+        const sourceRows = loadBookListReportRows(sourceKind);
+        const unreviewedRows = filterUnreviewedBooks(sourceRows, creatorReviewFilter);
+        content = [
+          renderBookListReportIntro(sourceKind, loadListBookReportSummary()),
+          renderPersonalListExclusionIntro(sourceRows.length, sourceRows.length - unreviewedRows.length),
+          renderBookListReportTable(unreviewedRows, sourceKind, { showListRatingRatio: false }),
+        ].join('\n');
+        script = BOOK_LIST_SORT_SCRIPT;
+      } else {
+        continue;
+      }
+      writePage(path.join(outDir, report.href), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '',
+        content,
+        script,
+        description: report.description,
+      });
+      logPhase(`${report.title}: rendered`);
+    }
+  }
+
+  if (sections.has('authors')) {
+    for (const report of AUTHOR_REPORTS) {
+      const { authors } = selectAuthors(iterateAuthors(), {
+        sortBy: report.sortBy,
+        minRatings: String(report.minRatings),
+        limit: String(limit),
+        direction: report.direction,
+      });
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: renderAuthorTable(authors, report.sortBy, report.direction),
+        script: AUTHOR_SORT_SCRIPT,
+        description: describeWithLeaders(
+          `${report.title} in the local Goodreads cache.`,
+          authors.slice(0, 3).map((author) => author.name),
+          report.title,
+        ),
+      });
+      logPhase(`${report.title}: ${authors.length} author(s)`);
+    }
+
+    for (const report of RECENTLY_DISCOVERED_AUTHORS_REPORTS) {
+      const recentlyDiscoveredAuthors = loadRecentlyDiscoveredAuthors(
+        RECENTLY_DISCOVERED_AUTHORS_LIMIT,
+        report.minRatings,
+        report.maxRatings,
+      );
+      const ratingRange =
+        report.maxRatings === null
+          ? `at least ${formatCount(report.minRatings)} ratings`
+          : `${formatCount(report.minRatings)}–${formatCount(report.maxRatings)} ratings`;
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: renderRecentlyDiscoveredAuthorsPage(
+          recentlyDiscoveredAuthors,
+          RECENTLY_DISCOVERED_AUTHORS_LIMIT,
+          report.minRatings,
+          report.maxRatings,
+        ),
+        script: RECENTLY_DISCOVERED_AUTHORS_SORT_SCRIPT,
+        description: describeWithLeaders(
+          `Most recently discovered authors in the local Goodreads cache with ${ratingRange}.`,
+          recentlyDiscoveredAuthors.slice(0, 3).map((author) => author.name),
+        ),
+      });
+      logPhase(`${report.title}: ${recentlyDiscoveredAuthors.length} author(s)`);
+    }
+  }
+
+  const publicationYearTallies = new Map<string, BookPublicationYearTally>();
+  const englishPublicationYearCounts = new Map<string, number>();
+  const listTagNames = (sections.has('core-books') || sections.has('publishers') || sections.has('genres'))
+    ? loadListTagNameSet()
+    : new Set<string>();
+  if (sections.has('core-books')) {
+    markPhase();
+    console.log(chalk.gray('   Scanning books and book_page for book reports...'));
+    const accumulators = createAccumulators();
+    const pageFrequency = new Map<number, number>();
+    const yearHeaps = new Map<number, YearBook[]>();
+    const highestRatedYearCounts = new Map<number, number>();
+    const topRatedYearHeaps = new Map<number, YearBook[]>();
+    const topRatedYearCounts = new Map<number, number>();
+    const longestWorks: LongestWorksCollector = { works: [], total: 0 };
+    const recentlyDiscoveredEnglish: RecentlyDiscoveredCollector = { rows: [] };
+    scanBooks(
+      accumulators,
+      limit,
+      yearHeaps,
+      highestRatedYearCounts,
+      publicationYearTallies,
+    );
+    scanEnglishWorks(
+      accumulators,
+      limit,
+      topRatedYearHeaps,
+      topRatedYearCounts,
+      englishPublicationYearCounts,
+      longestWorks,
+      pageFrequency,
+      recentlyDiscoveredEnglish,
+    );
+    resolveBookTitles(accumulators, yearHeaps);
+    scanBookPages(accumulators, limit);
+    resolveBookMetricColumns(accumulators);
+
+    for (const scope of BOOK_SCOPES) {
+      const acc = accumulators[scope.id];
+      for (const metric of BOOK_METRICS) {
+        writePage(path.join(outDir, scope.id, `${metric.id}.html`), {
+          title: `${scope.label} — ${metric.navLabel}`,
+          nav,
+          activeId: `${scope.id}/${metric.id}`,
+          rootPrefix: '../',
+          content: renderScopeToggle(scope, metric.id) + renderBookMetricPage(scope, metric, acc, limit),
+          description: describeScopeReport(
+            scope,
+            metric.navLabel,
+            `Distribution and top books across ${formatCount(acc.total)} ${scopeUnitLabel(scope.id)} in the local Goodreads cache.`,
+          ),
+          script: BOOK_METRIC_SORT_SCRIPT,
+        });
+      }
+      for (const report of DERIVED_REPORTS) {
+        writePage(path.join(outDir, scope.id, `${report.id}.html`), {
+          title: `${scope.label} — ${report.title}`,
+          nav,
+          activeId: `${scope.id}/${report.id}`,
+          rootPrefix: '../',
+          content: renderScopeToggle(scope, report.id) + renderDerivedPage(scope, report, acc, limit),
+          description: describeScopeReport(
+            scope,
+            report.title,
+            `Top books with ${report.dataLabel} data from ${formatCount(acc.total)} ${scopeUnitLabel(scope.id)} in scope.`,
+          ),
+          script: report.kind === 'review-ratio' ? DERIVED_SORT_SCRIPT : undefined,
+        });
+      }
+      for (const report of AVG_RATING_HISTOGRAM_REPORTS) {
+        writePage(path.join(outDir, scope.id, `${report.id}.html`), {
+          title: `${scope.label} — ${report.title}`,
+          nav,
+          activeId: `${scope.id}/${report.id}`,
+          rootPrefix: '../',
+          content: renderScopeToggle(scope, report.id) + renderAvgRatingHistogramPage(scope, report, acc),
+          description: describeScopeReport(
+            scope,
+            report.title,
+            `Average-rating distribution from ${formatCount(acc.avgRatingHistograms[report.id].count)} ${scopeUnitLabel(scope.id)} with scraped details.`,
+          ),
+        });
+      }
+      const recentlyDiscoveredRows =
+        scope.id === 'book-id'
+          ? loadRecentlyDiscoveredBooks(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
+          : scope.id === 'work-id'
+            ? loadRecentlyDiscoveredWorkIds(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
+            : scope.id === 'works'
+              ? loadRecentlyDiscoveredWorkReps(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
+              : recentlyDiscoveredEnglish.rows;
+      writePage(path.join(outDir, scope.id, `${RECENTLY_DISCOVERED_REPORT_ID}.html`), {
+        title: `${scope.label} — ${RECENTLY_DISCOVERED_REPORT_TITLE}`,
+        nav,
+        activeId: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}`,
+        rootPrefix: '../',
+        content:
+          renderScopeToggle(scope, RECENTLY_DISCOVERED_REPORT_ID) +
+          renderRecentlyDiscoveredPage(scope, recentlyDiscoveredRows, RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS),
+        script: RECENTLY_DISCOVERED_SORT_SCRIPT,
+        description: describeScopeReport(
+          scope,
+          RECENTLY_DISCOVERED_REPORT_TITLE,
+          scope.id === 'work-id'
+            ? `Most recently discovered work IDs with at least ${formatCount(RECENTLY_DISCOVERED_MIN_RATINGS)} ratings by MIN(books.first_seen), top ${formatCount(recentlyDiscoveredRows.length)}.`
+            : `Most recently discovered ${scopeUnitLabel(scope.id)} with at least ${formatCount(RECENTLY_DISCOVERED_MIN_RATINGS)} ratings by books.first_seen, top ${formatCount(recentlyDiscoveredRows.length)}.`,
+        ),
+      });
+      logPhase(`${scope.label}: ${formatCount(acc.total)} books`);
+    }
+
+    markPhase();
+    console.log(chalk.gray('   Writing highest-rated-by-year pages...'));
+    for (const report of YEAR_REPORTS) {
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: renderYearTable(
+          yearHeaps.get(report.year) ?? [],
+          report.year,
+          topRatedYearCounts.get(report.year) ?? 0,
+          accumulators['works-en'].total,
+          highestRatedYearCounts.get(report.year) ?? 0,
+        ),
+        script: YEAR_BOOK_SORT_SCRIPT,
+        description: describeHighestRatedYear(report.year, yearHeaps.get(report.year) ?? []),
+      });
+    }
+    logPhase(`Highest Rated by Year: ${YEAR_REPORTS.length} year(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Writing top-rated-by-year pages...'));
+    for (const report of TOP_RATED_YEAR_REPORTS) {
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: renderTopRatedYearTable(
+          topRatedYearHeaps.get(report.year) ?? [],
+          report.year,
+          topRatedYearCounts.get(report.year) ?? 0,
+          accumulators['works-en'].total,
+        ),
+        script: YEAR_BOOK_SORT_SCRIPT,
+        description: describeTopRatedYear(report.year, topRatedYearHeaps.get(report.year) ?? []),
+      });
+    }
+    logPhase(`Top Rated by Year: ${TOP_RATED_YEAR_REPORTS.length} year(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Scanning titles for title reports...'));
+    const titleStats = scanTitles();
+    const [firstCharReport, lastCharReport, firstWordReport] = TITLE_REPORTS;
+    writePage(path.join(outDir, `${firstCharReport.id}.html`), {
+      title: firstCharReport.title,
+      nav,
+      activeId: firstCharReport.id,
       rootPrefix: '../',
-      content: renderAuthorTable(authors, report.sortBy, report.direction),
-      script: AUTHOR_SORT_SCRIPT,
-      description: describeWithLeaders(
-        `${report.title} in the local Goodreads cache.`,
-        authors.slice(0, 3).map((author) => author.name),
-        report.title,
+      content: renderFrequencyPage(
+        `Books per first character of the title (characters with at least ${formatCount(TITLE_MIN_BOOKS)} books).`,
+        titleStats.firstChar.map((row) => ({ label: row.char, count: row.count })),
+        titleStats.total,
+        'First character',
+        listTagNames,
       ),
     });
-    console.log(chalk.gray(`   ${report.title}: ${authors.length} author(s)`));
+    writePage(path.join(outDir, `${lastCharReport.id}.html`), {
+      title: lastCharReport.title,
+      nav,
+      activeId: lastCharReport.id,
+      rootPrefix: '../',
+      content: renderFrequencyPage(
+        `Books per last character of the title (characters with at least ${formatCount(TITLE_MIN_BOOKS)} books).`,
+        titleStats.lastChar.map((row) => ({ label: row.char, count: row.count })),
+        titleStats.total,
+        'Last character',
+      ),
+    });
+    const topWords = titleStats.firstWords.slice(0, limit);
+    writePage(path.join(outDir, `${firstWordReport.id}.html`), {
+      title: firstWordReport.title,
+      nav,
+      activeId: firstWordReport.id,
+      rootPrefix: '../',
+      content: `<p>Top ${formatCount(topWords.length)} first words across ${formatCount(titleStats.total)} books.</p>\n${renderFirstWordTable(topWords, listTagNames)}`,
+    });
+    console.log(
+      chalk.gray(
+        `   Titles: ${formatCount(titleStats.total)} books · ${titleStats.firstChar.length}/${titleStats.lastChar.length} chars · ${topWords.length} first word(s)`,
+      ),
+    );
+
+    const db = getDb();
+    const loadFrequency = (column: 'language' | 'format'): { label: string; count: number }[] =>
+      db
+        .prepare(
+          `SELECT COALESCE(NULLIF(${column}, ''), '(none)') AS label, COUNT(*) AS count FROM book_page GROUP BY label ORDER BY count DESC`,
+        )
+        .all() as { label: string; count: number }[];
+
+    const languageRows = loadFrequency('language');
+    const languageTotal = languageRows.reduce((sum, row) => sum + row.count, 0);
+    writePage(path.join(outDir, 'book-detail', 'by-language.html'), {
+      title: 'Book Detail — Books by Language',
+      nav,
+      activeId: 'book-detail/by-language',
+      rootPrefix: '../',
+      content: renderFrequencyPage(
+        `Based on ${formatCount(languageTotal)} books with detail data.`,
+        languageRows,
+        languageTotal,
+        'Language',
+      ),
+      description: describeWithLeaders(
+        `Editions by language across ${formatCount(languageTotal)} books with detail data.`,
+        languageRows.slice(0, 3).map((row) => row.label),
+        'Book Detail — Books by Language',
+      ),
+    });
+
+    const formatRows = loadFrequency('format');
+    const formatTotal = formatRows.reduce((sum, row) => sum + row.count, 0);
+    writePage(path.join(outDir, 'book-detail', 'by-format.html'), {
+      title: 'Book Detail — Books by Format',
+      nav,
+      activeId: 'book-detail/by-format',
+      rootPrefix: '../',
+      content: renderFrequencyPage(
+        `Based on ${formatCount(formatTotal)} books with detail data.`,
+        formatRows,
+        formatTotal,
+        'Format',
+      ),
+      description: describeWithLeaders(
+        `Editions by format across ${formatCount(formatTotal)} books with detail data.`,
+        formatRows.slice(0, 3).map((row) => row.label),
+        'Book Detail — Books by Format',
+      ),
+    });
+
+    writePage(path.join(outDir, 'book-detail', 'by-page-count.html'), {
+      title: 'Book Detail — Books by Page Count',
+      nav,
+      activeId: 'book-detail/by-page-count',
+      rootPrefix: '../',
+      content: renderPageCountPage(pageFrequency),
+    });
+
+    writePage(path.join(outDir, 'book-detail', 'longest-works-by-page-count.html'), {
+      title: 'Book Detail — Longest Works by Page Count',
+      nav,
+      activeId: 'book-detail/longest-works-by-page-count',
+      rootPrefix: '../',
+      content: renderLongestWorksPage(longestWorks.works, longestWorks.total),
+      script: LONGEST_WORK_SORT_SCRIPT,
+      description: describeWithLeaders(
+        `Longest English works by page count across ${formatCount(longestWorks.total)} works with a page count.`,
+        longestWorks.works.slice(0, 3).map((work) => work.title),
+        'Book Detail — Longest Works by Page Count',
+      ),
+    });
+    logPhase(`Longest works by page count: ${longestWorks.works.length} work(s)`);
   }
 
-  console.log(chalk.gray('   Scanning books and book_page for book reports...'));
-  const accumulators = createAccumulators();
-  const pageFrequency = new Map<number, number>();
-  const yearHeaps = new Map<number, YearBook[]>();
-  const topRatedYearHeaps = new Map<number, YearBook[]>();
-  scanBooks(accumulators, pageFrequency, limit, yearHeaps);
-  scanEnglishWorks(accumulators, limit, topRatedYearHeaps);
-  resolveBookTitles(accumulators, yearHeaps);
-  scanBookPages(accumulators, limit);
-  resolveBookMetricColumns(accumulators);
 
-  for (const scope of BOOK_SCOPES) {
-    const acc = accumulators[scope.id];
-    for (const metric of BOOK_METRICS) {
-      writePage(path.join(outDir, scope.id, `${metric.id}.html`), {
-        title: `${scope.label} — ${metric.navLabel}`,
-        nav,
-        activeId: `${scope.id}/${metric.id}`,
-        rootPrefix: '../',
-        content: renderScopeToggle(scope, metric.id) + renderBookMetricPage(scope, metric, acc, limit),
-        description: describeScopeReport(
-          scope,
-          metric.navLabel,
-          `Distribution and top books across ${formatCount(acc.total)} ${scopeUnitLabel(scope.id)} in the local Goodreads cache.`,
-        ),
-        script: BOOK_METRIC_SORT_SCRIPT,
+  if (sections.has('publishers')) {
+    markPhase();
+    console.log(chalk.gray('   Loading publishers...'));
+    const publisherRows = loadPublisherRows();
+    const publisherBookCount = publisherRows.length;
+    const publisherCount = new Set(publisherRows.map((row) => row.publisher)).size;
+    const publisherIntro = `<p>Publisher data is known for ${formatCount(publisherBookCount)} books, spanning ${formatCount(publisherCount)} distinct publishers.</p>`;
+    for (const report of PUBLISHER_REPORTS) {
+      const publishers = computePublisherCatalog(publisherRows, {
+        sortBy: report.sortBy,
+        limit: String(PUBLISHER_REPORT_LIMIT),
       });
-    }
-    for (const report of DERIVED_REPORTS) {
-      writePage(path.join(outDir, scope.id, `${report.id}.html`), {
-        title: `${scope.label} — ${report.title}`,
+      const metric = report.sortBy === 'books' ? 'number of books' : 'total ratings';
+      const rankingIntro = `<p>Top ${formatCount(PUBLISHER_REPORT_LIMIT)} publishers by ${metric} (distinct works; each (publisher, work) is counted once using its highest-rated edition).</p>`;
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
         nav,
-        activeId: `${scope.id}/${report.id}`,
+        activeId: report.id,
         rootPrefix: '../',
-        content: renderScopeToggle(scope, report.id) + renderDerivedPage(scope, report, acc, limit),
-        description: describeScopeReport(
-          scope,
+        content: `${publisherIntro}\n${rankingIntro}\n${renderPublisherTable(publishers, report.sortBy, listTagNames)}`,
+        // Keep the pre-existing metric snippet as the meta description; the
+        // shared count paragraph would otherwise make both pages' snippets
+        // identical.
+        description: truncateDescription(htmlToText(rankingIntro)),
+      });
+      logPhase(`${report.title}: ${publishers.length} publisher(s)`);
+    }
+
+  }
+
+  if (sections.has('genres')) {
+    markPhase();
+    console.log(chalk.gray('   Loading genres...'));
+    const genreWorks = loadWorksWithGenres(GENRE_MIN_RATINGS, true);
+    const allGenres = aggregateGenreStats(genreWorks);
+    const topGenres = sortGenreStats(allGenres, 'points').slice(0, GENRE_REPORT_LIMIT);
+    writePage(path.join(outDir, `${GENRE_STATS_REPORT.id}.html`), {
+      title: GENRE_STATS_REPORT.title,
+      nav,
+      activeId: GENRE_STATS_REPORT.id,
+      rootPrefix: '../',
+      content: `<p>Based on ${formatCount(allGenres.length)} genres across ${formatCount(genreWorks.length)} works with at least ${formatCount(GENRE_MIN_RATINGS)} ratings. Books score 1 point each; position-weighted points start at 10 for a book's first genre, 9 for its second, and so on. Click a column heading to sort by books, points, ratings, or weighted ratings.</p>\n${renderGenreStatsTable(topGenres, 'points')}`,
+      script: GENRE_SORT_SCRIPT,
+    });
+    logPhase(`${GENRE_STATS_REPORT.title}: ${topGenres.length} genre(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Counting English works by year and building the genre-by-year table...'));
+    const englishWorksByYear = countEnglishWorksByYear();
+    const genreYears = selectGenreYears(englishWorksByYear, GENRE_BY_YEAR_MIN_WORKS);
+    const includedGenreYears = new Set(genreYears);
+    const genreYearsAll = aggregateGenreStatsByYear(genreWorks).filter((row) =>
+      includedGenreYears.has(row.year),
+    );
+    const topGenresByYear = selectTopGenresAcrossYears(genreYearsAll, GENRE_BY_YEAR_TOP_GENRES);
+    const yearsWorks = genreYears.reduce((sum, year) => sum + (englishWorksByYear.get(year) ?? 0), 0);
+    const yearRange = genreYears.length > 0 ? `${genreYears[0]}–${genreYears[genreYears.length - 1]}` : 'none';
+    writePage(path.join(outDir, `${GENRE_BY_YEAR_REPORT.id}.html`), {
+      title: GENRE_BY_YEAR_REPORT.title,
+      nav,
+      activeId: GENRE_BY_YEAR_REPORT.id,
+      rootPrefix: '../',
+      content: `<p>${formatCount(genreYears.length)} publication years (${yearRange}) with at least ${formatCount(GENRE_BY_YEAR_MIN_WORKS)} English works each, covering ${formatCount(yearsWorks)} deduped English works. Columns are the top ${formatCount(GENRE_BY_YEAR_TOP_GENRES)} genres by position-weighted points across those years; each cell shows that genre's points for the year. The year list is derived from the data, not fixed. Genre scoring matches the Books and Ratings report (first genre 10 points, second 9, and so on), and only works with genres and at least ${formatCount(GENRE_MIN_RATINGS)} ratings are scored.</p>\n${renderGenreYearTable(genreYearsAll, genreYears, topGenresByYear)}`,
+      description: `Top ${formatCount(GENRE_BY_YEAR_TOP_GENRES)} genres by position-weighted points for each publication year with at least ${formatCount(GENRE_BY_YEAR_MIN_WORKS)} English works.`,
+    });
+    logPhase(`${GENRE_BY_YEAR_REPORT.title}: ${genreYears.length} year(s), ${topGenresByYear.length} genre(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Loading genre similarity tags from the committed xref...'));
+    const genreSimilarityTags = loadGenreSimilarityTags();
+    writePage(path.join(outDir, `${GENRE_SIMILARITY_TAGS_REPORT.id}.html`), {
+      title: GENRE_SIMILARITY_TAGS_REPORT.title,
+      nav,
+      activeId: GENRE_SIMILARITY_TAGS_REPORT.id,
+      rootPrefix: '../',
+      content: `${renderGenreSimilarityTagsIntro(genreSimilarityTags)}\n${renderGenreSimilarityTagsTable(
+        genreSimilarityTags,
+      )}`,
+    });
+    console.log(
+      chalk.gray(
+        `   ${GENRE_SIMILARITY_TAGS_REPORT.title}: ${genreSimilarityTags.length} genre(s), ${genreSimilarityTags.reduce(
+          (sum, row) => sum + row.tags.length,
+          0,
+        )} tag(s)`,
+      ),
+    );
+
+  }
+
+  let listRows: ReturnType<typeof loadListRows> = [];
+  if (sections.has('lists')) {
+    markPhase();
+    console.log(chalk.gray('   Loading lists...'));
+    listRows = loadListRows();
+    const listsWithLikes = listRows.filter((row) => row.numLikes !== null).length;
+    for (const report of LIST_REPORTS) {
+      const sorted = sortListRows(listRows, report).slice(0, listLimit);
+      const intro =
+        report.sortBy === 'numLikes'
+          ? `Based on ${formatCount(listsWithLikes)} lists with likes data (of ${formatCount(listRows.length)} lists).`
+          : `${formatCount(listRows.length)} lists.`;
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: `<p>${intro} Click a column heading to sort.</p>\n${renderListTable(sorted, report.sortBy)}`,
+        script: LIST_SORT_SCRIPT,
+        description: describeWithLeaders(
+          `${report.title} from the local Goodreads list cache.`,
+          sorted.slice(0, 3).map((row) => row.title),
           report.title,
-          `Top books with ${report.dataLabel} data from ${formatCount(acc.total)} ${scopeUnitLabel(scope.id)} in scope.`,
         ),
       });
+      logPhase(`${report.title}: ${sorted.length} list(s)`);
     }
-    for (const report of AVG_RATING_HISTOGRAM_REPORTS) {
-      writePage(path.join(outDir, scope.id, `${report.id}.html`), {
-        title: `${scope.label} — ${report.title}`,
+
+  }
+
+  if (sections.has('list-books')) {
+    markPhase();
+    console.log(chalk.gray('   Loading list-book memberships...'));
+    const listBookSummary = loadListBookReportSummary();
+    for (const report of ALL_BOOK_LIST_REPORTS) {
+      const rows = loadBookListReportRows(report.kind);
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
         nav,
-        activeId: `${scope.id}/${report.id}`,
+        activeId: report.id,
         rootPrefix: '../',
-        content: renderScopeToggle(scope, report.id) + renderAvgRatingHistogramPage(scope, report, acc),
-        description: describeScopeReport(
-          scope,
+        content: `${renderBookListReportIntro(report.kind, listBookSummary)}\n${renderBookListReportTable(rows, report.kind)}`,
+        script: hasSortableBookListColumns(report.kind) ? BOOK_LIST_SORT_SCRIPT : undefined,
+        description: describeWithLeaders(
+          `${report.title} across tracked Goodreads lists.`,
+          rows.slice(0, 3).map((row) => row.title),
           report.title,
-          `Average-rating distribution from ${formatCount(acc.avgRatingHistograms[report.id].count)} ${scopeUnitLabel(scope.id)} with scraped details.`,
         ),
       });
+      logPhase(`${report.title}: ${rows.length} book(s)`);
     }
-    console.log(chalk.gray(`   ${scope.label}: ${formatCount(acc.total)} books`));
+
   }
 
-  console.log(chalk.gray('   Writing highest-rated-by-year pages...'));
-  for (const report of YEAR_REPORTS) {
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+  if (sections.has('lists')) {
+    const listHistograms = buildListHistograms(loadListHistogramSourceRows());
+    writePage(path.join(outDir, `${LIST_HISTOGRAMS_REPORT.id}.html`), {
+      title: LIST_HISTOGRAMS_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: LIST_HISTOGRAMS_REPORT.id,
       rootPrefix: '../',
-      content: renderYearTable(yearHeaps.get(report.year) ?? [], report.year),
-      description: describeHighestRatedYear(report.year, yearHeaps.get(report.year) ?? []),
+      content: renderListHistogramsPage(listHistograms),
     });
-  }
-  console.log(chalk.gray(`   Highest Rated by Year: ${YEAR_REPORTS.length} year(s)`));
+    logPhase(`${LIST_HISTOGRAMS_REPORT.title}: ${listHistograms.totalLists} list(s)`);
 
-  console.log(chalk.gray('   Writing top-rated-by-year pages...'));
-  for (const report of TOP_RATED_YEAR_REPORTS) {
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+    const updatedRows = loadListUpdatedRows(LIST_UPDATED_REPORT_LIMIT);
+    writePage(path.join(outDir, `${LIST_UPDATED_REPORT.id}.html`), {
+      title: LIST_UPDATED_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: LIST_UPDATED_REPORT.id,
       rootPrefix: '../',
-      content: renderTopRatedYearTable(topRatedYearHeaps.get(report.year) ?? [], report.year),
-      description: describeTopRatedYear(report.year, topRatedYearHeaps.get(report.year) ?? []),
+      content: `<p>${formatCount(updatedRows.length)} of at most ${formatCount(LIST_UPDATED_REPORT_LIMIT)} lists with at least one observed change to their tracked metadata, ordered by most recent change (ties by list ID). New and never-changed lists are excluded. Click a column heading to sort.</p>\n${renderListUpdatedTable(updatedRows)}`,
+      script: LIST_UPDATED_SORT_SCRIPT,
     });
-  }
-  console.log(chalk.gray(`   Top Rated by Year: ${TOP_RATED_YEAR_REPORTS.length} year(s)`));
+    logPhase(`${LIST_UPDATED_REPORT.title}: ${updatedRows.length} list(s)`);
 
-  console.log(chalk.gray('   Scanning titles for title reports...'));
-  const titleStats = scanTitles();
-  const listTagNames = loadListTagNameSet();
-  const [firstCharReport, lastCharReport, firstWordReport] = TITLE_REPORTS;
-  writePage(path.join(outDir, `${firstCharReport.id}.html`), {
-    title: firstCharReport.title,
-    nav,
-    activeId: firstCharReport.id,
-    rootPrefix: '../',
-    content: renderFrequencyPage(
-      `Books per first character of the title (characters with at least ${formatCount(TITLE_MIN_BOOKS)} books).`,
-      titleStats.firstChar.map((row) => ({ label: row.char, count: row.count })),
-      titleStats.total,
-      'First character',
-      listTagNames,
-    ),
-  });
-  writePage(path.join(outDir, `${lastCharReport.id}.html`), {
-    title: lastCharReport.title,
-    nav,
-    activeId: lastCharReport.id,
-    rootPrefix: '../',
-    content: renderFrequencyPage(
-      `Books per last character of the title (characters with at least ${formatCount(TITLE_MIN_BOOKS)} books).`,
-      titleStats.lastChar.map((row) => ({ label: row.char, count: row.count })),
-      titleStats.total,
-      'Last character',
-    ),
-  });
-  const topWords = titleStats.firstWords.slice(0, limit);
-  writePage(path.join(outDir, `${firstWordReport.id}.html`), {
-    title: firstWordReport.title,
-    nav,
-    activeId: firstWordReport.id,
-    rootPrefix: '../',
-    content: `<p>Top ${formatCount(topWords.length)} first words across ${formatCount(titleStats.total)} books.</p>\n${renderFirstWordTable(topWords, listTagNames)}`,
-  });
-  console.log(
-    chalk.gray(
-      `   Titles: ${formatCount(titleStats.total)} books · ${titleStats.firstChar.length}/${titleStats.lastChar.length} chars · ${topWords.length} first word(s)`,
-    ),
-  );
-
-  const db = getDb();
-  const loadFrequency = (column: 'language' | 'format'): { label: string; count: number }[] =>
-    db
-      .prepare(
-        `SELECT COALESCE(NULLIF(${column}, ''), '(none)') AS label, COUNT(*) AS count FROM book_page GROUP BY label ORDER BY count DESC`,
-      )
-      .all() as { label: string; count: number }[];
-
-  const languageRows = loadFrequency('language');
-  const languageTotal = languageRows.reduce((sum, row) => sum + row.count, 0);
-  writePage(path.join(outDir, 'book-detail', 'by-language.html'), {
-    title: 'Book Detail — Books by Language',
-    nav,
-    activeId: 'book-detail/by-language',
-    rootPrefix: '../',
-    content: renderFrequencyPage(
-      `Based on ${formatCount(languageTotal)} books with detail data.`,
-      languageRows,
-      languageTotal,
-      'Language',
-    ),
-    description: describeWithLeaders(
-      `Editions by language across ${formatCount(languageTotal)} books with detail data.`,
-      languageRows.slice(0, 3).map((row) => row.label),
-      'Book Detail — Books by Language',
-    ),
-  });
-
-  const formatRows = loadFrequency('format');
-  const formatTotal = formatRows.reduce((sum, row) => sum + row.count, 0);
-  writePage(path.join(outDir, 'book-detail', 'by-format.html'), {
-    title: 'Book Detail — Books by Format',
-    nav,
-    activeId: 'book-detail/by-format',
-    rootPrefix: '../',
-    content: renderFrequencyPage(
-      `Based on ${formatCount(formatTotal)} books with detail data.`,
-      formatRows,
-      formatTotal,
-      'Format',
-    ),
-    description: describeWithLeaders(
-      `Editions by format across ${formatCount(formatTotal)} books with detail data.`,
-      formatRows.slice(0, 3).map((row) => row.label),
-      'Book Detail — Books by Format',
-    ),
-  });
-
-  writePage(path.join(outDir, 'book-detail', 'by-page-count.html'), {
-    title: 'Book Detail — Books by Page Count',
-    nav,
-    activeId: 'book-detail/by-page-count',
-    rootPrefix: '../',
-    content: renderPageCountPage(pageFrequency),
-  });
-
-  console.log(chalk.gray('   Loading publishers...'));
-  const publisherRows = loadPublisherRows();
-  for (const report of PUBLISHER_REPORTS) {
-    const publishers = computePublisherCatalog(publisherRows, {
-      sortBy: report.sortBy,
-      limit: String(PUBLISHER_REPORT_LIMIT),
-    });
-    const metric = report.sortBy === 'books' ? 'number of books' : 'total ratings';
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+    const mostChangedRows = loadListMostChangesRows(LIST_UPDATED_REPORT_LIMIT);
+    writePage(path.join(outDir, `${LIST_MOST_CHANGES_REPORT.id}.html`), {
+      title: LIST_MOST_CHANGES_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: LIST_MOST_CHANGES_REPORT.id,
       rootPrefix: '../',
-      content: `<p>Top ${formatCount(PUBLISHER_REPORT_LIMIT)} publishers by ${metric} (distinct works; each (publisher, work) is counted once using its highest-rated edition).</p>\n${renderPublisherTable(publishers, report.sortBy, listTagNames)}`,
+      content: `<p>${formatCount(mostChangedRows.length)} of at most ${formatCount(LIST_UPDATED_REPORT_LIMIT)} lists with at least one observed change to their tracked metadata, ordered by number of changes (ties by last changed, then list ID). New and never-changed lists are excluded. Click a column heading to sort.</p>\n${renderListUpdatedTable(mostChangedRows, { tableId: 'list-most-changes-table', defaultSort: 'numChanged' })}`,
+      script: LIST_MOST_CHANGES_SORT_SCRIPT,
     });
-    console.log(chalk.gray(`   ${report.title}: ${publishers.length} publisher(s)`));
-  }
+    logPhase(`${LIST_MOST_CHANGES_REPORT.title}: ${mostChangedRows.length} list(s)`);
 
-  console.log(chalk.gray('   Loading genres...'));
-  const genreWorks = loadWorksWithGenres(GENRE_MIN_RATINGS, true);
-  const allGenres = aggregateGenreStats(genreWorks);
-  const topGenres = sortGenreStats(allGenres, 'points').slice(0, GENRE_REPORT_LIMIT);
-  writePage(path.join(outDir, `${GENRE_STATS_REPORT.id}.html`), {
-    title: GENRE_STATS_REPORT.title,
-    nav,
-    activeId: GENRE_STATS_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>Based on ${formatCount(allGenres.length)} genres across ${formatCount(genreWorks.length)} works with at least ${formatCount(GENRE_MIN_RATINGS)} ratings. Books score 1 point each; position-weighted points start at 10 for a book's first genre, 9 for its second, and so on. Click a column heading to sort by books, points, ratings, or weighted ratings.</p>\n${renderGenreStatsTable(topGenres, 'points')}`,
-    script: GENRE_SORT_SCRIPT,
-  });
-  console.log(chalk.gray(`   ${GENRE_STATS_REPORT.title}: ${topGenres.length} genre(s)`));
-
-  console.log(chalk.gray('   Loading genre similarity tags from the committed xref...'));
-  const genreSimilarityTags = loadGenreSimilarityTags();
-  writePage(path.join(outDir, `${GENRE_SIMILARITY_TAGS_REPORT.id}.html`), {
-    title: GENRE_SIMILARITY_TAGS_REPORT.title,
-    nav,
-    activeId: GENRE_SIMILARITY_TAGS_REPORT.id,
-    rootPrefix: '../',
-    content: `${renderGenreSimilarityTagsIntro(genreSimilarityTags)}\n${renderGenreSimilarityTagsTable(
-      genreSimilarityTags,
-    )}`,
-  });
-  console.log(
-    chalk.gray(
-      `   ${GENRE_SIMILARITY_TAGS_REPORT.title}: ${genreSimilarityTags.length} genre(s), ${genreSimilarityTags.reduce(
-        (sum, row) => sum + row.tags.length,
-        0,
-      )} tag(s)`,
-    ),
-  );
-
-  console.log(chalk.gray('   Loading lists...'));
-  const listRows = loadListRows();
-  const listsWithLikes = listRows.filter((row) => row.numLikes !== null).length;
-  for (const report of LIST_REPORTS) {
-    const sorted = sortListRows(listRows, report).slice(0, listLimit);
-    const intro =
-      report.sortBy === 'numLikes'
-        ? `Based on ${formatCount(listsWithLikes)} lists with likes data (of ${formatCount(listRows.length)} lists).`
-        : `${formatCount(listRows.length)} lists.`;
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+    const gapSettings = resolveListSitemapGapSettings();
+    const gapRows = queryListSitemapGapRows(gapSettings);
+    const totalGaps = countAllListSitemapGaps(gapSettings);
+    const withheldGaps = countWithheldListSitemapGaps(gapSettings);
+    const gapIntro = gapSettings.snapshotDate
+      ? `<p>Against the ${escapeHtml(gapSettings.snapshotDate)} sitemap, ${formatCount(totalGaps)} verified lists are missing overall. This table shows ${formatCount(gapRows.length)} of at most ${formatCount(LIST_SITEMAP_GAP_REPORT_LIMIT)} publishable lists, ordered by last sitemap date (never-seen lists last) and then list ID. A list must have a recorded verification, no gone outcome, and no more than ${formatCount(DEFAULT_MAX_RECENT_ERRORS)} failure outcomes (error, throttled, or gone) in the trailing ${formatCount(DEFAULT_RECENT_ERROR_WINDOW_DAYS)} days; ${formatCount(withheldGaps)} flaky lists are withheld by that rule. Click a column heading to sort.</p>`
+      : '<p>No completed list sitemap snapshot with entries is available yet, so no sitemap-gap lists can be published.</p>';
+    writePage(path.join(outDir, `${LIST_SITEMAP_GAP_REPORT.id}.html`), {
+      title: LIST_SITEMAP_GAP_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: LIST_SITEMAP_GAP_REPORT.id,
       rootPrefix: '../',
-      content: `<p>${intro} Click a column heading to sort.</p>\n${renderListTable(sorted, report.sortBy)}`,
+      content: `${gapIntro}\n${renderListSitemapGapTable(gapRows)}`,
+      script: LIST_SITEMAP_GAP_SORT_SCRIPT,
+    });
+    logPhase(`${LIST_SITEMAP_GAP_REPORT.title}: ${gapRows.length} list(s)`);
+
+    const staticLists = listRows
+      .filter((row) => row.isStatic)
+      .sort((a, b) => (Number(a.listId) || 0) - (Number(b.listId) || 0));
+    writePage(path.join(outDir, `${STATIC_LISTS_REPORT.id}.html`), {
+      title: STATIC_LISTS_REPORT.title,
+      nav,
+      activeId: STATIC_LISTS_REPORT.id,
+      rootPrefix: '../',
+      content: `<p>${formatCount(staticLists.length)} static lists (is_static=1), ordered by list ID. Click a column heading to sort.</p>\n${renderListTable(staticLists, 'createdAt')}`,
       script: LIST_SORT_SCRIPT,
-      description: describeWithLeaders(
-        `${report.title} from the local Goodreads list cache.`,
-        sorted.slice(0, 3).map((row) => row.title),
-        report.title,
-      ),
     });
-    console.log(chalk.gray(`   ${report.title}: ${sorted.length} list(s)`));
-  }
+    logPhase(`${STATIC_LISTS_REPORT.title}: ${staticLists.length} list(s)`);
 
-  console.log(chalk.gray('   Loading list-book memberships...'));
-  const listBookSummary = loadListBookReportSummary();
-  for (const report of ALL_BOOK_LIST_REPORTS) {
-    const rows = loadBookListReportRows(report.kind);
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+    const allCreators = aggregateListCreators(listRows);
+    for (const report of LIST_CREATOR_REPORTS) {
+      const topCreators = sortListCreators(allCreators, report.sortBy).slice(0, listLimit);
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: `<p>Based on ${formatCount(allCreators.length)} list creators across ${formatCount(listRows.length)} lists. Ranked by ${LIST_CREATOR_RANKING_LABELS[report.sortBy]}. Click a column heading to sort.</p>\n${renderListCreatorTable(topCreators, report.sortBy)}`,
+        script: LIST_CREATOR_SORT_SCRIPT,
+      });
+      logPhase(`${report.title}: ${topCreators.length} creator(s)`);
+    }
+
+    markPhase();
+    console.log(chalk.gray('   Loading list tags...'));
+    const listTagRows = loadListTagRows(listLimit);
+    const listTagTotal = countListTags();
+    writePage(path.join(outDir, `${LIST_TAG_REPORT.id}.html`), {
+      title: LIST_TAG_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: LIST_TAG_REPORT.id,
       rootPrefix: '../',
-      content: `${renderBookListReportIntro(report.kind, listBookSummary)}\n${renderBookListReportTable(rows, report.kind)}`,
-      script: hasSortableBookListColumns(report.kind) ? BOOK_LIST_SORT_SCRIPT : undefined,
-      description: describeWithLeaders(
-        `${report.title} across tracked Goodreads lists.`,
-        rows.slice(0, 3).map((row) => row.title),
-        report.title,
-      ),
+      content: `<p>The local cache knows about ${formatCount(listTagTotal)} distinct list tags from the unified list_tags xref. This table shows the top ${formatCount(listTagRows.length)} by number of lists.</p>\n${renderListTagTable(listTagRows)}`,
     });
-    console.log(chalk.gray(`   ${report.title}: ${rows.length} book(s)`));
+    logPhase(`${LIST_TAG_REPORT.title}: ${listTagRows.length} tag(s)`);
+
   }
 
-  const listHistograms = buildListHistograms(loadListHistogramSourceRows());
-  writePage(path.join(outDir, `${LIST_HISTOGRAMS_REPORT.id}.html`), {
-    title: LIST_HISTOGRAMS_REPORT.title,
-    nav,
-    activeId: LIST_HISTOGRAMS_REPORT.id,
-    rootPrefix: '../',
-    content: renderListHistogramsPage(listHistograms),
-  });
-  console.log(chalk.gray(`   ${LIST_HISTOGRAMS_REPORT.title}: ${listHistograms.totalLists} list(s)`));
-
-  const updatedRows = loadListUpdatedRows(LIST_UPDATED_REPORT_LIMIT);
-  writePage(path.join(outDir, `${LIST_UPDATED_REPORT.id}.html`), {
-    title: LIST_UPDATED_REPORT.title,
-    nav,
-    activeId: LIST_UPDATED_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>${formatCount(updatedRows.length)} of at most ${formatCount(LIST_UPDATED_REPORT_LIMIT)} lists with at least one observed change to their tracked metadata, ordered by most recent change (ties by list ID). New and never-changed lists are excluded. Click a column heading to sort.</p>\n${renderListUpdatedTable(updatedRows)}`,
-    script: LIST_UPDATED_SORT_SCRIPT,
-  });
-  console.log(chalk.gray(`   ${LIST_UPDATED_REPORT.title}: ${updatedRows.length} list(s)`));
-
-  const gapSettings = resolveListSitemapGapSettings();
-  const gapRows = queryListSitemapGapRows(gapSettings);
-  const withheldGaps = countWithheldListSitemapGaps(gapSettings);
-  const gapIntro = gapSettings.snapshotDate
-    ? `<p>Against the ${escapeHtml(gapSettings.snapshotDate)} sitemap, ${formatCount(gapRows.length)} of at most ${formatCount(LIST_SITEMAP_GAP_REPORT_LIMIT)} verified lists are missing, ordered by last sitemap date (never-seen lists last) and then list ID. A list must have a recorded verification, no gone outcome, and no more than ${formatCount(DEFAULT_MAX_RECENT_ERRORS)} failure outcomes (error, throttled, or gone) in the trailing ${formatCount(DEFAULT_RECENT_ERROR_WINDOW_DAYS)} days; ${formatCount(withheldGaps)} flaky lists are withheld by that rule. Click a column heading to sort.</p>`
-    : '<p>No completed list sitemap snapshot with entries is available yet, so no sitemap-gap lists can be published.</p>';
-  writePage(path.join(outDir, `${LIST_SITEMAP_GAP_REPORT.id}.html`), {
-    title: LIST_SITEMAP_GAP_REPORT.title,
-    nav,
-    activeId: LIST_SITEMAP_GAP_REPORT.id,
-    rootPrefix: '../',
-    content: `${gapIntro}\n${renderListSitemapGapTable(gapRows)}`,
-    script: LIST_SITEMAP_GAP_SORT_SCRIPT,
-  });
-  console.log(chalk.gray(`   ${LIST_SITEMAP_GAP_REPORT.title}: ${gapRows.length} list(s)`));
-
-  const staticLists = listRows
-    .filter((row) => row.isStatic)
-    .sort((a, b) => (Number(a.listId) || 0) - (Number(b.listId) || 0));
-  writePage(path.join(outDir, `${STATIC_LISTS_REPORT.id}.html`), {
-    title: STATIC_LISTS_REPORT.title,
-    nav,
-    activeId: STATIC_LISTS_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>${formatCount(staticLists.length)} static lists (is_static=1), ordered by list ID. Click a column heading to sort.</p>\n${renderListTable(staticLists, 'createdAt')}`,
-    script: LIST_SORT_SCRIPT,
-  });
-  console.log(chalk.gray(`   ${STATIC_LISTS_REPORT.title}: ${staticLists.length} list(s)`));
-
-  const allCreators = aggregateListCreators(listRows);
-  const topCreators = sortListCreators(allCreators).slice(0, listLimit);
-  writePage(path.join(outDir, `${LIST_CREATOR_REPORT.id}.html`), {
-    title: LIST_CREATOR_REPORT.title,
-    nav,
-    activeId: LIST_CREATOR_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>Based on ${formatCount(allCreators.length)} list creators across ${formatCount(listRows.length)} lists. Click a column heading to sort.</p>\n${renderListCreatorTable(topCreators)}`,
-    script: LIST_CREATOR_SORT_SCRIPT,
-  });
-  console.log(chalk.gray(`   ${LIST_CREATOR_REPORT.title}: ${topCreators.length} creator(s)`));
-
-  console.log(chalk.gray('   Loading list tags...'));
-  const listTagRows = loadListTagRows(listLimit);
-  writePage(path.join(outDir, `${LIST_TAG_REPORT.id}.html`), {
-    title: LIST_TAG_REPORT.title,
-    nav,
-    activeId: LIST_TAG_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>Top ${formatCount(listTagRows.length)} list tags by number of lists (from the unified list_tags xref).</p>\n${renderListTagTable(listTagRows)}`,
-  });
-  console.log(chalk.gray(`   ${LIST_TAG_REPORT.title}: ${listTagRows.length} tag(s)`));
-
-  console.log(chalk.gray('   Loading top tags from shelf directory snapshot...'));
-  const topTagRows = loadTopTagRows();
-  writePage(path.join(outDir, `${TAG_DIRECTORY_REPORT.id}.html`), {
-    title: TAG_DIRECTORY_REPORT.title,
-    nav,
-    activeId: TAG_DIRECTORY_REPORT.id,
-    rootPrefix: '../',
-    content: `${renderTopTagIntro(topTagRows)}\n${renderTopTagTable(topTagRows)}`,
-    script: TOP_TAG_SORT_SCRIPT,
-    description: describeWithLeaders(
-      'Top Goodreads shelf tags by book count.',
-      topTagRows.slice(0, 3).map((row) => row.tagName),
-      TAG_DIRECTORY_REPORT.title,
-    ),
-  });
-  console.log(chalk.gray(`   ${TAG_DIRECTORY_REPORT.title}: ${topTagRows.length} tag(s)`));
-
-  console.log(chalk.gray('   Loading books on first page of tags...'));
-  const firstPagePicks = loadTagFirstPagePicks({ limit: TAG_FIRST_PAGE_LIMIT });
-  writePage(path.join(outDir, `${TAG_FIRST_PAGE_REPORT.id}.html`), {
-    title: TAG_FIRST_PAGE_REPORT.title,
-    nav,
-    activeId: TAG_FIRST_PAGE_REPORT.id,
-    rootPrefix: '../',
-    content: `<p>Books appearing on the most tag first pages (positions 1–50), based on ${formatCount(firstPagePicks.totalTags)} tags and ${formatCount(firstPagePicks.totalDistinctBooks)} distinct first-page books (${formatCount(firstPagePicks.uncached)} not in cache). Top ${formatCount(firstPagePicks.picks.length)} shown.</p>\n${renderTagFirstPagePicksTable(firstPagePicks.picks)}`,
-  });
-  console.log(chalk.gray(`   ${TAG_FIRST_PAGE_REPORT.title}: ${firstPagePicks.picks.length} book(s)`));
-
-  console.log(chalk.gray('   Computing tag coverage (greedy set-cover over tag_books)...'));
-  const tagCoverage = loadTagCoverageReportRows();
-  writePage(path.join(outDir, `${TAG_COVERAGE_REPORT.id}.html`), {
-    title: TAG_COVERAGE_REPORT.title,
-    nav,
-    activeId: TAG_COVERAGE_REPORT.id,
-    rootPrefix: '../',
-    content: `${renderTagCoverageIntro(tagCoverage)}\n${renderTagCoverageTable(tagCoverage)}`,
-  });
-  console.log(
-    chalk.gray(
-      `   ${TAG_COVERAGE_REPORT.title}: ${tagCoverage.rows.length} tag(s), ${tagCoverage.rows[tagCoverage.rows.length - 1]?.pct.toFixed(1) ?? '0.0'}% coverage`,
-    ),
-  );
-
-  console.log(chalk.gray('   Loading top books per tag (by ratings and by # tags)...'));
-  const tagBookRows = loadTagBookReports([...TAG_BOOK_TAGS]);
-  const tagBookRowsByTagCount = loadTagBookReportsByTagCount([...TAG_BOOK_TAGS]);
-  for (const report of TAG_BOOK_REPORTS) {
-    const byTag = report.ranking === 'tagCount' ? tagBookRowsByTagCount : tagBookRows;
-    const books = byTag.get(report.tag) ?? [];
-    writePage(path.join(outDir, `${report.id}.html`), {
-      title: report.title,
+  if (sections.has('tags')) {
+    markPhase();
+    console.log(chalk.gray('   Loading top tags from shelf directory snapshot...'));
+    const topTagRows = loadTopTagRows();
+    writePage(path.join(outDir, `${TAG_DIRECTORY_REPORT.id}.html`), {
+      title: TAG_DIRECTORY_REPORT.title,
       nav,
-      activeId: report.id,
+      activeId: TAG_DIRECTORY_REPORT.id,
       rootPrefix: '../',
-      content: `${renderTagBookIntro(report)}\n${renderTagBookTable(books, report.ranking)}`,
-      script: TAG_BOOK_SORT_SCRIPT,
+      content: `${renderTopTagIntro(topTagRows)}\n${renderTopTagTable(topTagRows)}`,
+      script: TOP_TAG_SORT_SCRIPT,
       description: describeWithLeaders(
-        `${report.title} from cached Goodreads shelf data.`,
-        books.slice(0, 3).map((book) => book.title),
-        report.title,
+        'Top Goodreads shelf tags by book count.',
+        topTagRows.slice(0, 3).map((row) => row.tagName),
+        TAG_DIRECTORY_REPORT.title,
       ),
     });
-    console.log(chalk.gray(`   ${report.title}: ${books.length} book(s)`));
+    logPhase(`${TAG_DIRECTORY_REPORT.title}: ${topTagRows.length} tag(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Loading books on first page of tags...'));
+    const firstPagePicks = loadTagFirstPagePicks({ limit: TAG_FIRST_PAGE_LIMIT });
+    writePage(path.join(outDir, `${TAG_FIRST_PAGE_REPORT.id}.html`), {
+      title: TAG_FIRST_PAGE_REPORT.title,
+      nav,
+      activeId: TAG_FIRST_PAGE_REPORT.id,
+      rootPrefix: '../',
+      content: `<p>Books appearing on the most tag first pages (positions 1–50), based on ${formatCount(firstPagePicks.totalTags)} tags and ${formatCount(firstPagePicks.totalDistinctBooks)} distinct first-page books (${formatCount(firstPagePicks.uncached)} not in cache). Top ${formatCount(firstPagePicks.picks.length)} shown.</p>\n${renderTagFirstPagePicksTable(firstPagePicks.picks)}`,
+    });
+    logPhase(`${TAG_FIRST_PAGE_REPORT.title}: ${firstPagePicks.picks.length} book(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Computing tag coverage (greedy set-cover over tag_books)...'));
+    const tagCoverage = loadTagCoverageReportRows();
+    writePage(path.join(outDir, `${TAG_COVERAGE_REPORT.id}.html`), {
+      title: TAG_COVERAGE_REPORT.title,
+      nav,
+      activeId: TAG_COVERAGE_REPORT.id,
+      rootPrefix: '../',
+      content: `${renderTagCoverageIntro(tagCoverage)}\n${renderTagCoverageTable(tagCoverage)}`,
+    });
+    console.log(
+      chalk.gray(
+        `   ${TAG_COVERAGE_REPORT.title}: ${tagCoverage.rows.length} tag(s), ${tagCoverage.rows[tagCoverage.rows.length - 1]?.pct.toFixed(1) ?? '0.0'}% coverage`,
+      ),
+    );
+
+    markPhase();
+    console.log(chalk.gray('   Loading top books per tag (by ratings and by # tags)...'));
+    const tagBookRows = loadTagBookReports([...TAG_BOOK_TAGS]);
+    const tagBookRowsByTagCount = loadTagBookReportsByTagCount([...TAG_BOOK_TAGS]);
+    for (const report of TAG_BOOK_REPORTS) {
+      const byTag = report.ranking === 'tagCount' ? tagBookRowsByTagCount : tagBookRows;
+      const books = byTag.get(report.tag) ?? [];
+      writePage(path.join(outDir, `${report.id}.html`), {
+        title: report.title,
+        nav,
+        activeId: report.id,
+        rootPrefix: '../',
+        content: `${renderTagBookIntro(report)}\n${renderTagBookTable(books, report.ranking)}`,
+        script: TAG_BOOK_SORT_SCRIPT,
+        description: describeWithLeaders(
+          `${report.title} from cached Goodreads shelf data.`,
+          books.slice(0, 3).map((book) => book.title),
+          report.title,
+        ),
+      });
+      logPhase(`${report.title}: ${books.length} book(s)`);
+    }
+
   }
 
-  console.log(chalk.gray('   Loading author top-book ratings histogram...'));
-  const authorTopBookHistogram = loadAuthorTopBookHistogram();
-  writePage(path.join(outDir, `${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id}.html`), {
-    title: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.title,
-    nav,
-    activeId: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id,
-    rootPrefix: '../',
-    content: renderAuthorTopBookHistogram(authorTopBookHistogram),
-  });
-  console.log(chalk.gray(`   ${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.title}: ${authorTopBookHistogram.totalAuthors} author(s)`));
+  if (sections.has('authors')) {
+    markPhase();
+    console.log(chalk.gray('   Loading author top-book ratings histogram...'));
+    const authorTopBookHistogram = loadAuthorTopBookHistogram();
+    writePage(path.join(outDir, `${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id}.html`), {
+      title: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.title,
+      nav,
+      activeId: AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.id,
+      rootPrefix: '../',
+      content: renderAuthorTopBookHistogram(authorTopBookHistogram),
+    });
+    logPhase(`${AUTHOR_TOP_BOOK_HISTOGRAM_REPORT.title}: ${authorTopBookHistogram.totalAuthors} author(s)`);
 
-  console.log(chalk.gray('   Loading field coverage...'));
-  const fieldCoverageRows = loadFieldCoverageRows();
-  writePage(path.join(outDir, 'per-field.html'), {
-    title: 'Per Field',
-    nav,
-    activeId: 'overall/per-field',
-    rootPrefix: '',
-    content: renderFieldCoveragePage(fieldCoverageRows),
-  });
-  console.log(chalk.gray(`   Per Field: ${fieldCoverageRows.length} field(s)`));
+  }
 
-  console.log(chalk.gray('   Loading ratings coverage...'));
-  const ratingsCoverage = loadCoverageCounts();
-  writePage(path.join(outDir, 'ratings-histogram.html'), {
-    title: 'Ratings Histogram',
-    nav,
-    activeId: 'overall/ratings-histogram',
-    rootPrefix: '',
-    content: renderOverallRatingsHistogram(ratingsCoverage),
-  });
-  console.log(chalk.gray(`   Ratings Histogram: ${formatCount(ratingsCoverage.totalAll)} book(s)`));
+  if (sections.has('coverage')) {
+    markPhase();
+    console.log(chalk.gray('   Loading field coverage...'));
+    const fieldCoverageRows = loadFieldCoverageRows();
+    writePage(path.join(outDir, 'per-field.html'), {
+      title: 'Per Field',
+      nav,
+      activeId: 'overall/per-field',
+      rootPrefix: '',
+      content: renderFieldCoveragePage(fieldCoverageRows),
+    });
+    logPhase(`Per Field: ${fieldCoverageRows.length} field(s)`);
 
-  console.log(chalk.gray('   Loading publication years...'));
-  const publicationYears = loadPublicationYearSummary();
-  writePage(path.join(outDir, 'publication-years.html'), {
-    title: 'Publication Years',
-    nav,
-    activeId: 'overall/publication-years',
-    rootPrefix: '',
-    content: renderPublicationYearsPage(publicationYears),
-  });
-  console.log(chalk.gray(`   Publication Years: ${formatCount(publicationYears.total)} book(s)`));
+    markPhase();
+    console.log(chalk.gray('   Loading ratings coverage...'));
+    const ratingsCoverage = loadCoverageCounts();
+    writePage(path.join(outDir, 'ratings-histogram.html'), {
+      title: 'Ratings Histogram',
+      nav,
+      activeId: 'overall/ratings-histogram',
+      rootPrefix: '',
+      content: renderOverallRatingsHistogram(ratingsCoverage),
+    });
+    logPhase(`Ratings Histogram: ${formatCount(ratingsCoverage.totalAll)} book(s)`);
 
-  console.log(chalk.gray('   Loading books added by day...'));
-  const booksAdded = loadBooksAddedBuckets({ days: BOOKS_ADDED_DAYS });
-  writePage(path.join(outDir, 'books-added.html'), {
-    title: 'Books Added',
-    nav,
-    activeId: 'overall/books-added',
-    rootPrefix: '',
-    content: renderBooksAddedPage(booksAdded),
-  });
-  console.log(chalk.gray(`   Books Added: ${formatCount(booksAdded.addedInWindow)} in the last ${BOOKS_ADDED_DAYS} days`));
+    markPhase();
+    console.log(chalk.gray('   Loading publication years...'));
+    const publicationYears = loadPublicationYearSummary(
+      publicationYearTallies,
+      englishPublicationYearCounts,
+    );
+    writePage(path.join(outDir, 'publication-years.html'), {
+      title: 'Publication Years',
+      nav,
+      activeId: 'overall/publication-years',
+      rootPrefix: '',
+      content: renderPublicationYearsPage(publicationYears),
+    });
+    console.log(
+      chalk.gray(
+        `   Publication Years: ${formatCount(publicationYears.total.bookId)} book_id row(s), ${formatCount(publicationYears.total.worksEn)} English work(s)`,
+      ),
+    );
 
-  console.log(chalk.gray('   Loading authors added by day...'));
-  const authorsAdded = loadAuthorArrivalBuckets();
-  writePage(path.join(outDir, 'authors-added.html'), {
-    title: 'Authors Added',
-    nav,
-    activeId: 'overall/authors-added',
-    rootPrefix: '',
-    content: renderAuthorsAddedPage(authorsAdded),
-  });
-  console.log(chalk.gray(`   Authors Added: ${formatCount(authorsAdded.addedInWindow)} across ${formatCount(authorsAdded.buckets.length)} day(s)`));
+  }
 
-  writePage(path.join(outDir, 'index.html'), {
-    title: 'Overview',
-    nav,
-    activeId: 'overall',
-    rootPrefix: '',
-    content: renderOverview(nav, limit, listLimit),
-  });
+  if (sections.has('added')) {
+    markPhase();
+    console.log(chalk.gray('   Loading books added by day...'));
+    const booksAdded = loadBooksAddedBuckets({ days: BOOKS_ADDED_DAYS });
+    writePage(path.join(outDir, 'books-added.html'), {
+      title: 'Books Added',
+      nav,
+      activeId: 'overall/books-added',
+      rootPrefix: '',
+      content: renderBooksAddedPage(booksAdded),
+    });
+    logPhase(`Books Added: ${formatCount(booksAdded.addedInWindow)} in the last ${BOOKS_ADDED_DAYS} days`);
 
-  writeFileAtomic(path.join(outDir, 'sitemap.xml'), renderSitemap(sitemapUrls));
-  console.log(chalk.gray(`   sitemap.xml: ${sitemapUrls.length} URL(s)`));
-  console.log(chalk.green.bold(`\n📄 Published ${written} pages to ${outDir}`));
+    markPhase();
+    console.log(chalk.gray('   Loading authors added by day...'));
+    const authorsAdded = loadAuthorArrivalBuckets();
+    writePage(path.join(outDir, 'authors-added.html'), {
+      title: 'Authors Added',
+      nav,
+      activeId: 'overall/authors-added',
+      rootPrefix: '',
+      content: renderAuthorsAddedPage(authorsAdded),
+    });
+    logPhase(`Authors Added: ${formatCount(authorsAdded.addedInWindow)} across ${formatCount(authorsAdded.buckets.length)} day(s)`);
+
+    markPhase();
+    console.log(chalk.gray('   Computing author ID boundaries...'));
+    const authorIdBoundaries = computeAuthorIdYearBoundaries({ minYear: 2007, window: 300, threshold: 0.3 });
+    writePage(path.join(outDir, 'author-id-boundaries.html'), {
+      title: 'Author ID Boundaries',
+      nav,
+      activeId: 'overall/author-id-boundaries',
+      rootPrefix: '',
+      content: renderAuthorIdBoundariesPage(authorIdBoundaries),
+    });
+    logPhase(`Author ID Boundaries: ${authorIdBoundaries.yearBoundaries.length} year(s), ${authorIdBoundaries.monthBoundaries.length} month(s)`);
+
+  }
+
+  if (sections.has('meta')) {
+    writePage(path.join(outDir, 'index.html'), {
+      title: 'Goodreads Zeitgeist: Site-Wide Goodreads Statistics',
+      headTitle: `Goodreads Zeitgeist — Site-Wide Goodreads Statistics (${navStatValue(navStats, 'book_id')} Books)`,
+      nav,
+      activeId: 'overall',
+      rootPrefix: '',
+      content: renderOverview(nav, limit, listLimit, navStats),
+      description:
+        'Goodreads Zeitgeist publishes Goodreads statistics, site-wide Goodreads data, and Goodreads trends across books, authors, lists, tags, and ratings.',
+    });
+
+    const sitemapPath = path.join(outDir, 'sitemap.xml');
+    const nextSitemap = renderSitemap(sitemapEntries);
+    const existingSitemap = fs.existsSync(sitemapPath) ? fs.readFileSync(sitemapPath, 'utf8') : null;
+    // A no-op rewrite still changes mtime, which makes the uploader send the
+    // file again. Skip it when the XML is byte-identical.
+    if (existingSitemap !== nextSitemap) {
+      writeFileAtomic(sitemapPath, nextSitemap);
+      logPhase(`sitemap.xml: ${sitemapEntries.length} URL(s)`);
+    } else {
+      unchanged++;
+      unchangedPages.push('sitemap.xml');
+      logPhase(`sitemap.xml: unchanged (${sitemapEntries.length} URL(s))`);
+    }
+  }
+  if (unchangedPages.length > 0) {
+    console.log(chalk.gray(`\n   Unchanged (${unchangedPages.length}):`));
+    for (const page of unchangedPages) console.log(chalk.gray(`     ${page}`));
+  }
+  const suffix = unchanged > 0 ? ` (${unchanged} unchanged)` : '';
+  console.log(chalk.green.bold(`\n📄 Published ${written} pages to ${outDir} in ${fmtPhase(Date.now() - publishStarted)}${suffix}`));
 }

@@ -17,10 +17,10 @@ import {
 } from './bookPageParse.ts';
 import { ratingsStatsColumns } from './ratingsStats.ts';
 
-// Pacing: uniform random 2000–4000 ms at millisecond precision (deliberately
+// Pacing: uniform random 1500–3000 ms at millisecond precision (deliberately
 // NOT utils.delay(), which inflates each range by ~1.5x and adds 100 ms).
-const PACE_MIN_MS = 2000;
-const PACE_MAX_MS = 4000;
+const PACE_MIN_MS = 1500;
+const PACE_MAX_MS = 3000;
 
 export interface BrowserBookScrapeOptions {
   limit: number;
@@ -28,7 +28,7 @@ export interface BrowserBookScrapeOptions {
   skipHas: string[];
   sort: string;
   engine: 'axios' | 'browser';
-  candidateSource?: 'default' | 'coverage-gap';
+  candidateSource?: 'default' | 'coverage-gap' | 'missing-work-id';
   allWorks?: boolean;
   dryRun?: boolean;
   force?: boolean;
@@ -415,6 +415,39 @@ export function buildCoverageGapQuery(opts: { limit: number; minRatings?: number
   return { sql, params };
 }
 
+// Missing-work-id candidates: books with no work_id that also have no
+// book_page row. Scraping one fills work_id (plus the rest of the page
+// fields), which is the gap the ratingsCoverageHistogram WORK-ID column
+// exposes. Excluding book_page rows keeps the pool resumable: a scraped book
+// leaves it even when the page turned out to have no work link.
+export function buildMissingWorkIdQuery(opts: { limit: number; minRatings?: number; sort?: string }): { sql: string; params: any[] } {
+  const where: string[] = [
+    'b.is_bad = 0',
+    'b.requires_auth = 0',
+    'bp.book_id IS NULL',
+    "(b.work_id IS NULL OR b.work_id = '')",
+  ];
+  const params: any[] = [];
+  if (opts.minRatings !== undefined) {
+    where.push('b.ratings >= ?');
+    params.push(Number(opts.minRatings));
+  }
+  const sort = opts.sort || 'ratingsDesc';
+  let order: string;
+  if (sort === 'random') order = 'RANDOM()';
+  else if (sort === 'ratingsAsc') order = 'b.ratings ASC, b.id ASC';
+  else order = 'b.ratings DESC, b.id ASC';
+  const sql = `
+    SELECT b.id, b.title, b.ratings
+    FROM books b
+    LEFT JOIN book_page bp ON bp.book_id = b.id
+    WHERE ${where.join(' AND ')}
+    ORDER BY ${order}
+    LIMIT ?`;
+  params.push(Number(opts.limit));
+  return { sql, params };
+}
+
 export async function runBrowserBookScrape(options: BrowserBookScrapeOptions): Promise<ScrapeRunSummary> {
   const strict = process.env.GOODREADS_STRICT_THROTTLE === '1';
   const cooldownMs = options.cooldownMs ?? 60_000;
@@ -447,6 +480,13 @@ export async function runBrowserBookScrape(options: BrowserBookScrapeOptions): P
       allWorks: options.allWorks,
     });
     candidates = db.prepare(sql).all(...params) as { id: string; title: string; ratings: number }[];
+  } else if (candidateSource === 'missing-work-id') {
+    const { sql, params } = buildMissingWorkIdQuery({
+      limit: options.limit,
+      minRatings: options.minRatings,
+      sort: options.sort,
+    });
+    candidates = db.prepare(sql).all(...params) as { id: string; title: string; ratings: number }[];
   } else {
     const { sql, params } = buildCandidateQuery({
       skipHas: options.skipHas,
@@ -456,7 +496,15 @@ export async function runBrowserBookScrape(options: BrowserBookScrapeOptions): P
     });
     candidates = db.prepare(sql).all(...params) as { id: string; title: string; ratings: number }[];
   }
-  console.log(chalk.gray(`   Backlog: ${candidates.length.toLocaleString()} candidate(s) ${candidateSource === 'coverage-gap' ? (options.allWorks ? '(all works with work_id without a book_page row)' : '(work reps without a book_page row, most ratings first)') : 'matching criteria'}`));
+  const backlogLabel =
+    candidateSource === 'coverage-gap'
+      ? options.allWorks
+        ? '(all works with work_id without a book_page row)'
+        : '(work reps without a book_page row, most ratings first)'
+      : candidateSource === 'missing-work-id'
+        ? '(books with no work_id and no book_page row)'
+        : 'matching criteria';
+  console.log(chalk.gray(`   Backlog: ${candidates.length.toLocaleString()} candidate(s) ${backlogLabel}`));
 
   if (options.dryRun) {
     for (const c of candidates) {

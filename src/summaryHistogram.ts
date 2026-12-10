@@ -187,11 +187,13 @@ export interface CoverageBook {
 export interface CoverageCounts {
   all: number[];
   work: number[];
+  workWithField: number[];
   works: number[];
   field: number[];
   worksWithField: number[];
   totalAll: number;
   totalWork: number;
+  totalWorkWithField: number;
   totalWorks: number;
   totalField: number;
   totalWorksWithField: number;
@@ -204,11 +206,13 @@ export function buildCoverageCounts(
 ): CoverageCounts {
   const all = new Array<number>(buckets.length).fill(0);
   const work = new Array<number>(buckets.length).fill(0);
+  const workWithField = new Array<number>(buckets.length).fill(0);
   const works = new Array<number>(buckets.length).fill(0);
   const field = new Array<number>(buckets.length).fill(0);
   const worksWithField = new Array<number>(buckets.length).fill(0);
   let totalAll = 0;
   let totalWork = 0;
+  let totalWorkWithField = 0;
   let totalWorks = 0;
   let totalField = 0;
   let totalWorksWithField = 0;
@@ -229,6 +233,12 @@ export function buildCoverageCounts(
     if (book.id && fieldIds.has(book.id)) {
       field[idx]++;
       totalField++;
+      // Books with a work id whose own row also has field coverage
+      // (WORK-ID ∩ FIELD). This is the numerator for %WORKID+F.
+      if (book.workId) {
+        workWithField[idx]++;
+        totalWorkWithField++;
+      }
       // A distinct work whose representative edition also sits in the
       // field-coverage cache (WORKS ∩ FIELD).
       if (book.workRep) {
@@ -238,7 +248,7 @@ export function buildCoverageCounts(
     }
   }
 
-  return { all, work, works, field, worksWithField, totalAll, totalWork, totalWorks, totalField, totalWorksWithField };
+  return { all, work, workWithField, works, field, worksWithField, totalAll, totalWork, totalWorkWithField, totalWorks, totalField, totalWorksWithField };
 }
 
 export function renderCoverageHistogram(c: CoverageCounts, buckets: RatingBucket[] = BUCKETS): string[] {
@@ -257,12 +267,13 @@ export function renderCoverageHistogram(c: CoverageCounts, buckets: RatingBucket
   const P2W = Math.max(8, ...buckets.map((_, i) => pct(c.works[i], c.all[i]).length)); // header: %WORKS
   const FPW = Math.max(7, ...buckets.map((_, i) => pct(c.field[i], c.all[i]).length)); // header: %FIELD
   const PWF = Math.max(7, ...buckets.map((_, i) => pct(c.worksWithField[i], c.works[i]).length)); // header: %WORK+F
-  const rule = '-'.repeat(LW + AW + WW + W2W + FW + WWF + PW + P2W + FPW + PWF + 8 * 2);
+  const PWIDF = Math.max(9, ...buckets.map((_, i) => pct(c.workWithField[i], c.work[i]).length)); // header: %WORKID+F
+  const rule = '-'.repeat(LW + AW + WW + W2W + FW + WWF + PW + P2W + FPW + PWF + PWIDF + 10 * 3);
 
   lines.push('');
   lines.push(chalk.cyan.bold('Book Cache Ratings Coverage by Subset'));
-  lines.push(chalk.gray('   ALL = cached books · WORK-ID = has a work id · WORKS = distinct works (de-duplicated) · FIELD = has a book_page field-coverage row · WORK+F = a distinct work whose representative edition also has a field-coverage row'));
-  lines.push(chalk.gray('   % columns = within-bracket coverage; %WORK+F is of the WORKS subset'));
+  lines.push(chalk.gray('   ALL = cached books · WORK-ID = has a work id · WORKS = distinct works (de-duplicated) · FIELD = has a book_page field-coverage row · WORK+F = a distinct work whose representative edition also has a field-coverage row · WORKID+F = a book with a work id whose own row also has field coverage'));
+  lines.push(chalk.gray('   % columns = within-bracket coverage; %WORK+F is of the WORKS subset; %WORKID+F is of the WORK-ID subset'));
   lines.push(chalk.gray(rule));
   lines.push(
     chalk.white(
@@ -275,7 +286,8 @@ export function renderCoverageHistogram(c: CoverageCounts, buckets: RatingBucket
       col('%WORKID', PW) + ' | ' +
       col('%WORKS', P2W) + ' | ' +
       col('%FIELD', FPW) + ' | ' +
-      col('%WORK+F', PWF)
+      col('%WORK+F', PWF) + ' | ' +
+      col('%WORKID+F', PWIDF)
     )
   );
   lines.push(chalk.gray(rule));
@@ -286,6 +298,7 @@ export function renderCoverageHistogram(c: CoverageCounts, buckets: RatingBucket
     const work = c.work[i];
     const works = c.works[i];
     const field = c.field[i];
+    const workWithField = c.workWithField[i];
     const worksWithField = c.worksWithField[i];
     const allStr = all > 0 ? chalk.yellow(formatNum(all).padStart(AW)) : chalk.gray(formatNum(all).padStart(AW));
     const workStr = work > 0 ? chalk.green(formatNum(work).padStart(WW)) : chalk.gray(formatNum(work).padStart(WW));
@@ -293,13 +306,13 @@ export function renderCoverageHistogram(c: CoverageCounts, buckets: RatingBucket
     const fieldStr = field > 0 ? chalk.green(formatNum(field).padStart(FW)) : chalk.gray(formatNum(field).padStart(FW));
     const wfStr = worksWithField > 0 ? chalk.green(formatNum(worksWithField).padStart(WWF)) : chalk.gray(formatNum(worksWithField).padStart(WWF));
     lines.push(
-      `${chalk.white(label)} | ${allStr} | ${workStr} | ${worksStr} | ${fieldStr} | ${wfStr} | ${chalk.cyan(pct(work, all).padStart(PW))} | ${chalk.cyan(pct(works, all).padStart(P2W))} | ${chalk.cyan(pct(field, all).padStart(FPW))} | ${chalk.cyan(pct(worksWithField, works).padStart(PWF))}`
+      `${chalk.white(label)} | ${allStr} | ${workStr} | ${worksStr} | ${fieldStr} | ${wfStr} | ${chalk.cyan(pct(work, all).padStart(PW))} | ${chalk.cyan(pct(works, all).padStart(P2W))} | ${chalk.cyan(pct(field, all).padStart(FPW))} | ${chalk.cyan(pct(worksWithField, works).padStart(PWF))} | ${chalk.cyan(pct(workWithField, work).padStart(PWIDF))}`
     );
   }
 
   lines.push(chalk.gray(rule));
   lines.push(chalk.cyan.bold(
-    `Total: cache ${formatNum(c.totalAll)} | work-id ${formatNum(c.totalWork)} (${pct(c.totalWork, c.totalAll)} of cache) | works ${formatNum(c.totalWorks)} (${pct(c.totalWorks, c.totalAll)} of cache) | field ${formatNum(c.totalField)} (${pct(c.totalField, c.totalAll)} of cache) | work+field ${formatNum(c.totalWorksWithField)} (${pct(c.totalWorksWithField, c.totalWorks)} of works)`
+    `Total: cache ${formatNum(c.totalAll)} | work-id ${formatNum(c.totalWork)} (${pct(c.totalWork, c.totalAll)} of cache) | works ${formatNum(c.totalWorks)} (${pct(c.totalWorks, c.totalAll)} of cache) | field ${formatNum(c.totalField)} (${pct(c.totalField, c.totalAll)} of cache) | work+field ${formatNum(c.totalWorksWithField)} (${pct(c.totalWorksWithField, c.totalWorks)} of works) | work-id+field ${formatNum(c.totalWorkWithField)} (${pct(c.totalWorkWithField, c.totalWork)} of work-id)`
   ));
   return lines;
 }

@@ -3,6 +3,7 @@ import { scrapeAllUserLists, scrapeListBooks, scrapeBookDetails, ListMetadata, B
 import { loadState, saveState, syncBooksToCache, getBook, upsertBook, syncAuthorsToCache, type State, type ListState, type CachedBook, type BookCache, type AuthorCache } from './storage.ts';
 import { delay, formatDate, formatBookLink } from './utils.ts';
 import { appendToLog } from './logger.ts';
+import { globalListPosition } from './listBooks.ts';
 
 // Removed books were seen on this list on a past run, so their metadata is
 // usually already in SQLite even though the in-run BookCache is empty (the
@@ -149,7 +150,7 @@ export async function checkUpdates(userId: string, source = 'check'): Promise<vo
           let finalPub = bookCache[book.id]?.published || book.published;
 
           const bookLink = formatBookLink(bookCache[book.id]?.title || book.title, book.id);
-          const msg = `ADDED to "${list.title}" (List: ${listId}): ${bookLink} by ${bookCache[book.id]?.author || book.author} (Pos: ${book.position}, Ratings: ${bookCache[book.id]?.ratings || book.ratings}, Pub: ${finalPub})`;
+          const msg = `ADDED to "${list.title}" (List: ${listId}): ${bookLink} by ${bookCache[book.id]?.author || book.author} (Pos: ${globalListPosition(book.page ?? 1, book.position)}, Ratings: ${bookCache[book.id]?.ratings || book.ratings}, Pub: ${finalPub})`;
           console.log(chalk.magenta.bold(`  ✨ ${msg}`));
           await appendToLog(msg);
         }

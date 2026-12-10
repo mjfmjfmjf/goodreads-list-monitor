@@ -16,6 +16,10 @@ export interface AuthorRescanOptions extends AuthorTopStatsOptions {
   sort?: string;
   minYear?: string;
   minBookYear?: string;
+  maxBooks?: string;
+  // Explicit ids to scrape (rescrape-top-authors), bypassing every ranking
+  // filter in the --multiPage path. The caller owns selection and order.
+  candidateAuthorIds?: string[];
 }
 
 // An author is "statless" when no author-page count and no average ever parsed
@@ -104,6 +108,7 @@ export interface MultiPageSelectionOptions {
   sortBy: string;
   minRatings: number;
   maxRatings: number;
+  maxBooks?: number;
   onlyUntouched?: boolean;
   missingField?: string;
   bookStats?: Record<string, AuthorBookStats>;
@@ -187,6 +192,10 @@ export function selectMultiPageAuthors(
       if (!isMultiPage) continue;
       if (!(filterRatings >= opts.minRatings && filterRatings <= opts.maxRatings)) continue;
     }
+    // --maxBooks is a cap on QUALIFYING books (same minRatings/minBookYear
+    // qualification as the sort), not a raw catalog size. Authors with no
+    // qualifying book count as 0 and stay eligible.
+    if (opts.maxBooks !== undefined && (stats?.books ?? 0) > opts.maxBooks) continue;
     selected.push({ id, name: entry.name ?? id, entry, value: authorSortValue(entry, opts.sortBy, opts.bookStats) });
   }
   selected.sort((a, b) => compareAuthorsBySort(a, b, opts.sortBy));
@@ -212,6 +221,7 @@ export function selectStatlessAuthors(
       ? (opts.bookStats?.[entry.id]?.topRatings ?? 0)
       : parseNum(entry.numRatings);
     if (!(filterRatings >= opts.minRatings && filterRatings <= opts.maxRatings)) continue;
+    if (opts.maxBooks !== undefined && (opts.bookStats?.[entry.id]?.books ?? 0) > opts.maxBooks) continue;
     selected.push({ id, name: entry.name ?? id, entry, value: authorSortValue(entry, opts.sortBy, opts.bookStats) });
   }
   selected.sort((a, b) => compareAuthorsBySort(a, b, opts.sortBy));
@@ -221,7 +231,8 @@ export function selectStatlessAuthors(
 export async function runAuthorRescan(options: AuthorRescanOptions = {}): Promise<void> {
   const startTs = Date.now();
   console.log(chalk.cyan.bold(`\n👤 Author Rescan starting...`));
-  console.log(chalk.gray(`   Options: multiPage=${!!options.multiPage} onlyUntouched=${!!options.onlyUntouched} sortBy=${options.sortBy || '(default)'} limit=${options.limit || '(default)'} minAge=${options.minAge || 0} minRatings=${options.minRatings ?? 'any'} maxRatings=${options.maxRatings ?? 'any'} rescanMissing=${!!options.rescanMissing} rescanMissingField=${options.rescanMissingField || 'n/a'} minBookYear=${options.minBookYear || 0}`));
+  const maxBooks = options.maxBooks !== undefined ? parseNum(options.maxBooks) : undefined;
+  console.log(chalk.gray(`   Options: multiPage=${!!options.multiPage} onlyUntouched=${!!options.onlyUntouched} sortBy=${options.sortBy || '(default)'} limit=${options.limit || '(default)'} minAge=${options.minAge || 0} minRatings=${options.minRatings ?? 'any'} maxRatings=${options.maxRatings ?? 'any'} maxBooks=${maxBooks ?? 'any'} rescanMissing=${!!options.rescanMissing} rescanMissingField=${options.rescanMissingField || 'n/a'} minBookYear=${options.minBookYear || 0}`));
 
   console.log(chalk.gray('   Counting authors...'));
   console.log(chalk.gray(`   ${countAuthors().toLocaleString()} authors in cache`));
@@ -240,8 +251,21 @@ export async function runAuthorRescan(options: AuthorRescanOptions = {}): Promis
   // each author with their qualifying-book aggregate.
   let bookStats: Record<string, AuthorBookStats> | undefined;
   let effectiveSortBy = sortBy;
+  const candidateMode = !!(options.candidateAuthorIds && options.candidateAuthorIds.length > 0);
 
-  if (options.rescanMissing) {
+  if (candidateMode) {
+    // rescrape-top-authors supplies an explicit union; bypass every ranking
+    // filter and keep the caller's order (numeric id ascending). The caller
+    // also decides whether to crawl the full catalog (--multiPage).
+    effectiveSortBy = 'numRatings';
+    authors = [];
+    for (const id of options.candidateAuthorIds!) {
+      const entry = getAuthorById(id);
+      if (!entry) continue;
+      authors.push({ id, name: entry.name ?? id, entry, value: parseNum(entry.numRatings) });
+    }
+    console.log(chalk.cyan.bold(`\n👤 Author Rescan: re-scraping ${authors.length.toLocaleString('en-US')} selected authors${options.multiPage ? ' (multi-page)' : ' (first page only)'} (rescrape-top-authors union)`));
+  } else if (options.rescanMissing) {
     // Every statless author, ordered by book popularity, sliced by --limit.
     // This path used to map all of them with value 0 and apply neither a sort
     // nor a slice, so `--rescanMissing --limit 100` scraped the entire ~222k
@@ -253,12 +277,13 @@ export async function runAuthorRescan(options: AuthorRescanOptions = {}): Promis
     // order is a no-op that would tie the whole tail together. Auto-upgrade to
     // book popularity, the same way --minBookYear upgrades topRatings below.
     effectiveSortBy = sortBy === 'numRatings' ? 'topRatings' : sortBy;
-    bookStats = isBookBasedSort(effectiveSortBy) ? loadAuthorBookStats(0, minRatingsMissing) : undefined;
+    bookStats = isBookBasedSort(effectiveSortBy) || maxBooks !== undefined ? loadAuthorBookStats(0, minRatingsMissing) : undefined;
     authors = selectStatlessAuthors(iterateAuthors(), {
       limit,
       sortBy: effectiveSortBy,
       minRatings: minRatingsMissing,
       maxRatings: maxRatingsMissing,
+      ...(maxBooks !== undefined ? { maxBooks } : {}),
       ...(bookStats ? { bookStats } : {}),
     });
     console.log(chalk.cyan.bold(`\n👤 Author Rescan: scanning authors with no stats (top ${limit} by ${effectiveSortBy === 'topRatings' ? 'top book ratings' : effectiveSortBy})`));
@@ -274,13 +299,14 @@ export async function runAuthorRescan(options: AuthorRescanOptions = {}): Promis
     // multiPage path below.
     const minBookYear = options.minBookYear !== undefined ? parseNum(options.minBookYear) : 0;
     const bookBased = isBookBasedSort(sortBy);
-    bookStats = (bookBased || minBookYear > 0) ? loadAuthorBookStats(minBookYear, minRatings) : undefined;
+    bookStats = (bookBased || minBookYear > 0 || maxBooks !== undefined) ? loadAuthorBookStats(minBookYear, minRatings) : undefined;
     effectiveSortBy = sortBy === 'topRatings' && minBookYear > 0 ? 'newestYear' : sortBy;
     authors = selectMultiPageAuthors(iterateAuthors(), {
       limit,
       sortBy: effectiveSortBy,
       minRatings,
       maxRatings,
+      ...(maxBooks !== undefined ? { maxBooks } : {}),
       missingField: field,
       ...(bookStats ? { bookStats } : {}),
     });
@@ -296,7 +322,7 @@ export async function runAuthorRescan(options: AuthorRescanOptions = {}): Promis
     // With --onlyUntouched, restrict to authors that have never been
     // multi-page-crawled (no catalogPages recorded yet) so a first pass only
     // targets the not-yet-done tail instead of re-evaluating completed ones.
-const sortBy = (options.sortBy || (options.rescanMissingField ? 'topRatings' : 'numRatings')) as string;
+    const sortBy = (options.sortBy || (options.rescanMissingField ? 'topRatings' : 'numRatings')) as string;
     const minRatings = options.minRatings !== undefined ? parseNum(options.minRatings) : 0;
     const maxRatings = options.maxRatings !== undefined ? parseNum(options.maxRatings) : Infinity;
     const untouchedOnly = !!options.onlyUntouched;
@@ -305,13 +331,14 @@ const sortBy = (options.sortBy || (options.rescanMissingField ? 'topRatings' : '
     // and newestYear sorts. Authors with no qualifying book are excluded.
     const minBookYear = options.minBookYear !== undefined ? parseNum(options.minBookYear) : 0;
     const bookBased = isBookBasedSort(sortBy);
-    bookStats = (bookBased || minBookYear > 0) ? loadAuthorBookStats(minBookYear, minRatings) : undefined;
+    bookStats = (bookBased || minBookYear > 0 || maxBooks !== undefined) ? loadAuthorBookStats(minBookYear, minRatings) : undefined;
     effectiveSortBy = sortBy === 'topRatings' && minBookYear > 0 ? 'newestYear' : sortBy;
     authors = selectMultiPageAuthors(iterateAuthors(), {
       limit,
       sortBy: effectiveSortBy,
       minRatings,
       maxRatings,
+      ...(maxBooks !== undefined ? { maxBooks } : {}),
       onlyUntouched: untouchedOnly,
       ...(bookStats ? { bookStats } : {}),
     });
@@ -320,7 +347,7 @@ const sortBy = (options.sortBy || (options.rescanMissingField ? 'topRatings' : '
       effectiveSortBy === 'newestYear' ? 'newest qualifying book year' :
       effectiveSortBy === 'ratingsRate' ? 'ratings growth / day' :
       effectiveSortBy;
-    console.log(chalk.cyan.bold(`\n👤 Author Rescan: re-scraping multi-page authors${untouchedOnly ? ' (never crawled)' : ''} (Top ${limit} by ${sortLabel}, ≥${minRatings.toLocaleString()} ratings${minBookYear > 0 ? `, books from ${minBookYear}+` : ''})`));
+    console.log(chalk.cyan.bold(`\n👤 Author Rescan: re-scraping multi-page authors${untouchedOnly ? ' (never crawled)' : ''} (Top ${limit} by ${sortLabel}, ≥${minRatings.toLocaleString()} ratings${minBookYear > 0 ? `, books from ${minBookYear}+` : ''}${maxBooks !== undefined ? `, ≤${maxBooks.toLocaleString()} books` : ''})`));
   } else {
       const selected = selectAuthors(iterateAuthors(), options);
       authors = selected.authors;

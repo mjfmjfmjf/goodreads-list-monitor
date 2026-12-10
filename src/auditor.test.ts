@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { buildTagShelvesIndex, tagShelvedCount, findBelowTagShelves, resolveMissingWorkIds } from './auditor.ts';
+import { buildTagShelvesIndex, tagShelvedCount, findBelowTagShelves, resolveMissingWorkIds, displayListPosition } from './auditor.ts';
 
 const row = (bookId: string | number, shelved?: number | null) => ({ book_id: bookId, shelved });
 const workRow = (bookId: string | number, workId: string | number, shelved: number) => ({ book_id: bookId, work_id: workId, shelved });
@@ -101,5 +101,17 @@ describe('resolveMissingWorkIds', () => {
     );
     expect(tagShelvedCount(index, '51964', workIdByBook.get('51964'))).toBe(742);
     expect(findBelowTagShelves([{ id: '51964' }], index, workIdByBook, 10)).toEqual([]);
+  });
+});
+
+describe('displayListPosition', () => {
+  it('uses the global displayed rank when td.number is present', () => {
+    // Page 4, row 60 on the list page, displayed by Goodreads as rank 351.
+    expect(displayListPosition({ reportedRank: 351, page: 4, position: 60 })).toBe(351);
+  });
+
+  it('globalizes the page-local row ordinal when td.number is absent', () => {
+    expect(displayListPosition({ page: 4, position: 60 })).toBe(360);
+    expect(displayListPosition({ page: 1, position: 1 })).toBe(1);
   });
 });

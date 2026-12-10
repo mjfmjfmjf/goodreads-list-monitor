@@ -1,3 +1,3 @@
 ## How to read this report
 
-PLACEHOLDER — Fallback note for author reports that do not yet have their own page-specific file. Write one or two paragraphs explaining what {{report}} measures, which Goodreads fields it uses, and any caveats about the local cache. This note appears above the table only when no matching `author-*.md` override exists.
+DRAFT NOTE: {{report}} summarizes authors and their Goodreads activity, ranked by the metric named in the title. Columns typically show the author, total ratings, reviews, shelved count, and catalog pages, with the ranked metric first. Figures come from the latest cached author-profile scrape and move as profiles are refreshed.

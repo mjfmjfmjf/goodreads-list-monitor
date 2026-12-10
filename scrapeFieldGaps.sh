@@ -15,15 +15,29 @@
 #   ./scrapeFieldGaps.sh --limit 100
 #   ./scrapeFieldGaps.sh --limit 300000
 #   ./scrapeFieldGaps.sh --limit 50 --minRatings 100000
+#   ./scrapeFieldGaps.sh --missing-work-id --minRatings 100000 --sort random --limit 300000
 #   ./scrapeFieldGaps.sh --dryRun --limit 10     # list the backlog only, no network/writes
 #   ./scrapeFieldGaps.sh --help                  # full command help from the CLI
+#
+# Modes:
+#   (default)           coverage gap — work-representative editions with no book_page row
+#   --missing-work-id   books with NO work_id at all (and no book_page row) — fills work_id
 if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
-  sed -n '1,22p' "$0"
+  awk '/^if /{exit} {print}' "$0"
   npm run browser-book-scrape -- --help 2>/dev/null | sed -n '1,40p'
   exit 0
 fi
 date
 echo starting scrapeFieldGaps.sh
-npm run browser-book-scrape -- --candidate coverage-gap "$@"
+candidate=coverage-gap
+args=()
+for arg in "$@"; do
+  if [ "$arg" = "--missing-work-id" ]; then
+    candidate=missing-work-id
+  else
+    args+=("$arg")
+  fi
+done
+npm run browser-book-scrape -- --candidate "$candidate" "${args[@]}"
 echo ended scrapeFieldGaps.sh
 date

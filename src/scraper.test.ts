@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as cheerio from 'cheerio';
-import { extractAuthorId, acceptAuthorListMatch, findOnAuthorPage, extractShelfPageLinks, isPermanentAuthorPageFailure, parseTagListPage, parseAuthorStats, reanchorShelfPage, parseListTags, parseListMeta, parseListBookVoteMetrics, parseListBookPage } from './scraper.ts';
+import { extractAuthorId, acceptAuthorListMatch, findOnAuthorPage, extractShelfPageLinks, isPermanentAuthorPageFailure, parseTagListPage, parseAuthorStats, reanchorShelfPage, parseListTags, parseListMeta, parseListBookVoteMetrics, parseListBookPage, parseListBookRows } from './scraper.ts';
 
 describe('parseListBookVoteMetrics', () => {
   it('reads votes and score from the whole list row, even outside .greyText.smallText', () => {
@@ -55,6 +55,22 @@ describe('parseListBookPage', () => {
     expect(books.map((book) => book.reportedRank)).toEqual([29, 734]);
     expect(books[0]).toMatchObject({ title: 'The Woman in the Window', votes: 63, score: 5906, page: 9 });
     expect(books[1]).toMatchObject({ votes: 1, score: 99, page: 9 });
+  });
+
+  it('reuses an already-loaded DOM without changing the parsed rows', () => {
+    const html = `<div id="all_votes"><table class="tableList">
+      <tr itemscope itemtype="http://schema.org/Book">
+        <td class="number">4</td>
+        <td>
+          <a class="bookTitle" href="/book/show/789-slug"><span itemprop="name">Shared DOM Book</span></a>
+          <a class="authorName" href="/author/show/77.Author">Author</a>
+          <span class="minirating">4.11 avg rating — 1,234 ratings</span>
+          <a class="bookTitle" href="/book/show/789-slug">Shared DOM Book</a>
+        </td>
+      </tr>
+    </table></div>`;
+
+    expect(parseListBookRows(cheerio.load(html), 2)).toEqual(parseListBookPage(html, 2));
   });
 });
 
