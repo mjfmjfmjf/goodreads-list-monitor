@@ -51,7 +51,7 @@ export interface TargetSelectionOptions {
 
 export interface SkippedTarget {
   book: TargetBook;
-  reason: 'missing_isbn';
+  reason: 'missing_isbn' | 'listed_edition_missing_isbn';
 }
 
 export interface VotePlan {
@@ -244,16 +244,19 @@ export function buildVotePlan(year: number, listId: string, targetBooks: TargetB
 export interface ExistingListBook {
   bookId: string;
   title?: string;
+  workId?: string | null;
   votes: number | null;
   position: number | null;
   reportedRank: number | null;
+  isbn13?: string | null;
+  isbn10?: string | null;
 }
 
 export interface PlannedRemoval {
   bookId: string;
   title?: string;
   currentVotes: number | null;
-  reason: 'not_in_target' | 'over_budget';
+  reason: 'not_in_target' | 'over_budget' | 'duplicate_work';
   safeToRemove: boolean; // false if removal would leave 0 votes
 }
 
@@ -263,6 +266,9 @@ export interface PlannedAddition {
   preferredIsbn: string;
   reasonText: string;
   targetRank: number; // 1-based in desired final order
+  // 'listed_edition' means this work is already on the list under another
+  // edition; vote that edition instead of adding a duplicate.
+  source: 'target_edition' | 'listed_edition';
 }
 
 export interface PlannedReorder {
@@ -300,6 +306,7 @@ export function buildVoteActionPlan(args: {
   const existingById = new Map(args.existingBooks.map((b) => [b.bookId, b]));
   const myVotedBookIds = args.myVotedBookIds ?? new Set<string>();
   const targetIds = new Set(base.votableTargets.map((b) => b.bookId));
+  const targetWorkIds = new Set(base.votableTargets.map((b) => b.workId).filter((id) => id !== ''));
   const notes: string[] = [];
 
   if (!args.myVotesDetected) {
@@ -308,56 +315,110 @@ export function buildVoteActionPlan(args: {
     notes.push('My-vote detection ran: no my-voted books found on this list.');
   }
 
-  // Removals: my votes on books not in target, highest-voter books first.
+  // Every listed edition, keyed by work, so we never add a second edition of a
+  // work the list already contains.
+  const existingByWork = new Map<string, ExistingListBook[]>();
+  for (const book of args.existingBooks) {
+    if (!book.workId) continue;
+    const list = existingByWork.get(book.workId) ?? [];
+    list.push(book);
+    existingByWork.set(book.workId, list);
+  }
+
+  const additions: PlannedAddition[] = [];
+  const reorders: PlannedReorder[] = [];
+  const skipped: SkippedTarget[] = [...base.skippedMissingIsbn];
+  const keptVoteIds = new Set<string>();
+  let listedEditionAdds = 0;
+
+  for (let i = 0; i < base.votableTargets.length; i++) {
+    const target = base.votableTargets[i];
+    const targetRank = i + 1;
+    const listed = target.workId ? existingByWork.get(target.workId) ?? [] : [];
+    const targetListed = existingById.get(target.bookId);
+
+    // If I already voted for this work (target edition or any listed edition),
+    // keep that one vote and reorder it to the target position.
+    const votedListed = listed.filter((b) => myVotedBookIds.has(b.bookId));
+    const votedTarget = targetListed && myVotedBookIds.has(target.bookId) ? targetListed : null;
+    const voted = votedTarget ?? votedListed[0] ?? null;
+    if (voted) {
+      keptVoteIds.add(voted.bookId);
+      reorders.push({
+        bookId: voted.bookId,
+        title: voted.title ?? target.title,
+        desiredPosition: targetRank,
+        currentPosition: voted.position,
+      });
+      continue;
+    }
+
+    // Work is already on the list under a different edition: vote the listed
+    // edition so the list does not gain a duplicate.
+    if (listed.length > 0) {
+      const candidate = listed.find((b) => pickPreferredIsbn(b.isbn13, b.isbn10)) ?? null;
+      if (!candidate) {
+        skipped.push({ book: target, reason: 'listed_edition_missing_isbn' });
+        continue;
+      }
+      listedEditionAdds++;
+      additions.push({
+        bookId: candidate.bookId,
+        title: candidate.title ?? target.title,
+        preferredIsbn: pickPreferredIsbn(candidate.isbn13, candidate.isbn10)!,
+        reasonText: reasonTextForBook(target),
+        targetRank,
+        source: 'listed_edition',
+      });
+      continue;
+    }
+
+    // New work: add the target (representative) edition by ISBN.
+    if (!target.preferredIsbn) {
+      skipped.push({ book: target, reason: 'missing_isbn' });
+      continue;
+    }
+    additions.push({
+      bookId: target.bookId,
+      title: target.title,
+      preferredIsbn: target.preferredIsbn,
+      reasonText: reasonTextForBook(target),
+      targetRank,
+      source: 'target_edition',
+    });
+  }
+
+  // Removals: any vote not kept as a target's one vote. Votes for another
+  // edition of a target work are duplicate_work and are cleaned up.
   const removalCandidates: PlannedRemoval[] = [];
   for (const bookId of myVotedBookIds) {
-    if (targetIds.has(bookId)) continue;
+    if (keptVoteIds.has(bookId)) continue;
     const existing = existingById.get(bookId);
+    const workId = existing?.workId ?? null;
+    const isTargetWork = workId ? targetWorkIds.has(workId) : targetIds.has(bookId);
+    const reason: PlannedRemoval['reason'] = isTargetWork ? 'duplicate_work' : 'not_in_target';
     const currentVotes = existing?.votes ?? null;
-    const safeToRemove = currentVotes === null ? false : currentVotes >= 2;
+    const safeToRemove = reason === 'duplicate_work'
+      ? true
+      : currentVotes === null ? false : currentVotes >= 2;
     removalCandidates.push({
       bookId,
       title: existing?.title,
       currentVotes,
-      reason: 'not_in_target',
+      reason,
       safeToRemove,
     });
   }
   removalCandidates.sort((a, b) => (b.currentVotes ?? -1) - (a.currentVotes ?? -1) || a.bookId.localeCompare(b.bookId));
 
-  // Additions: target books missing from list (or not currently present) in target order.
-  const additions: PlannedAddition[] = [];
-  for (let i = 0; i < base.votableTargets.length; i++) {
-    const book = base.votableTargets[i];
-    if (existingById.has(book.bookId)) continue;
-    additions.push({
-      bookId: book.bookId,
-      title: book.title,
-      preferredIsbn: book.preferredIsbn!,
-      reasonText: reasonTextForBook(book),
-      targetRank: i + 1,
-    });
-  }
-
-  // Reorders: desired final positions for votable targets that exist on list.
-  const reorders: PlannedReorder[] = [];
-  for (let i = 0; i < base.votableTargets.length; i++) {
-    const book = base.votableTargets[i];
-    const existing = existingById.get(book.bookId);
-    if (!existing) continue;
-    reorders.push({
-      bookId: book.bookId,
-      title: book.title,
-      desiredPosition: i + 1,
-      currentPosition: existing.position,
-    });
-  }
-
   if (base.targetBooks.length > voteBudget) {
     notes.push(`Target has ${base.targetBooks.length} qualifying works but vote budget is ${voteBudget}; only the top ${voteBudget} ISBN-bearing targets are planned.`);
   }
-  if (base.skippedMissingIsbn.length > 0) {
-    notes.push(`${base.skippedMissingIsbn.length} qualifying target works skipped (missing ISBN) — pass 1 is ISBN-only.`);
+  if (skipped.length > 0) {
+    notes.push(`${skipped.length} qualifying target works skipped (missing ISBN or listed edition has no ISBN) — pass 1 is ISBN-only.`);
+  }
+  if (listedEditionAdds > 0) {
+    notes.push(`${listedEditionAdds} target work(s) already on the list; voting the listed edition instead of adding a duplicate.`);
   }
 
   return {
@@ -365,7 +426,7 @@ export function buildVoteActionPlan(args: {
     listId: args.listId,
     targetBooks: base.targetBooks,
     votableTargets: base.votableTargets,
-    skippedMissingIsbn: base.skippedMissingIsbn,
+    skippedMissingIsbn: skipped,
     existingById,
     myVotedBookIds,
     removals: removalCandidates,

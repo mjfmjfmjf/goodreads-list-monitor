@@ -95,9 +95,11 @@ function parseListInput(list: string): string {
 function loadExistingListBooks(listId: string): ExistingListBook[] {
   const rows = getDb()
     .prepare(`
-      SELECT lb.book_id, b.title, lb.votes, lb.position, lb.reported_rank
+      SELECT lb.book_id, b.title, b.work_id, lb.votes, lb.position, lb.reported_rank,
+             bp.isbn13, bp.isbn10
       FROM list_books lb
       LEFT JOIN books b ON b.id = lb.book_id
+      LEFT JOIN book_page bp ON bp.book_id = lb.book_id
       WHERE lb.list_id = ? AND lb.gone_at IS NULL
       ORDER BY lb.position ASC, lb.book_id ASC
     `)
@@ -105,9 +107,12 @@ function loadExistingListBooks(listId: string): ExistingListBook[] {
   return rows.map((row) => ({
     bookId: String(row.book_id),
     title: row.title ?? undefined,
+    workId: row.work_id == null ? null : String(row.work_id),
     votes: row.votes == null ? null : Number(row.votes),
     position: row.position == null ? null : Number(row.position),
     reportedRank: row.reported_rank == null ? null : Number(row.reported_rank),
+    isbn13: row.isbn13 == null ? null : String(row.isbn13),
+    isbn10: row.isbn10 == null ? null : String(row.isbn10),
   }));
 }
 
@@ -297,13 +302,21 @@ async function mutationDelay(): Promise<void> {
   await sleep(ms);
 }
 
-function detectMyVotedBookIdsFromHtml(html: string): Set<string> {
+// Goodreads renders <span id="list_book_voted_<id>" style="display:none"> for
+// EVERY book; the span is only shown when the logged-in user has voted for it.
+// Only visible spans (no inline display:none) count as votes.
+export function detectMyVotedBookIdsFromHtml(html: string): Set<string> {
   const ids = new Set<string>();
-  // Voted-state span is rendered for books the logged-in user has voted for.
-  // This is the most reliable signal (present in page source; no JS timing dependency).
-  for (const m of html.matchAll(/id=["']list_book_voted_(\d+)["']/g)) ids.add(m[1]);
-  // Older markup: explicit removeBookById onclick.
-  for (const m of html.matchAll(/removeBookById\((\d+)\)/g)) ids.add(m[1]);
+  let spans = 0;
+  for (const m of html.matchAll(/<span\b[^>]*\bid=["']list_book_voted_(\d+)["'][^>]*>/gi)) {
+    spans++;
+    if (/display\s*:\s*none|visibility\s*:\s*hidden/i.test(m[0])) continue;
+    ids.add(m[1]);
+  }
+  // Older markup has no voted-state span; fall back to explicit remove links.
+  if (spans === 0) {
+    for (const m of html.matchAll(/removeBookById\((\d+)\)/g)) ids.add(m[1]);
+  }
   return ids;
 }
 
@@ -313,14 +326,14 @@ async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
   return await page.evaluate(() => {
     const ids = new Set<string>();
 
-    // Strongest signal: "added to your list" block exists for this book.
+    // Strongest signal: the "added to your list" span is visible. The same
+    // span exists hidden for unvoted books, so visibility is required.
     for (const span of Array.from(document.querySelectorAll('span[id^="list_book_voted_"]'))) {
       const m = (span.id || '').match(/^list_book_voted_(\d+)$/);
       if (!m) continue;
-      const text = (span.textContent || '').toLowerCase();
-      if (text.includes('added to your list')) ids.add(m[1]);
-      // Presence of the voted span itself is also a strong signal.
-      else ids.add(m[1]);
+      const style = getComputedStyle(span as HTMLElement);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      ids.add(m[1]);
     }
 
     // Hidden vote button means already voted.
@@ -354,9 +367,12 @@ async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
           || label.includes('remove');
       };
       const removeLink = anchors.find(isRemoveControl) || null;
-      const removeVisible = !!removeLink && getComputedStyle(removeLink).display !== 'none' && getComputedStyle(removeLink).visibility !== 'hidden';
-      const rowText = (row.textContent || '').toLowerCase();
-      if (removeVisible || rowText.includes('added to your list')) ids.add(bookId);
+      const removeVisible = !!removeLink && (removeLink as HTMLElement).offsetParent !== null
+        && getComputedStyle(removeLink).display !== 'none'
+        && getComputedStyle(removeLink).visibility !== 'hidden';
+      // Do not use row text: the hidden voted span's "added to your list"
+      // text is present in textContent even when the book is not voted.
+      if (removeVisible) ids.add(bookId);
     }
 
     // Defensive: visible removeBookById links anywhere on page.
@@ -364,7 +380,7 @@ async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
       const m = (a.getAttribute('onclick') || '').match(/removeBookById\((\d+)\)/);
       if (!m) continue;
       const el = a as HTMLElement;
-      if (getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden') ids.add(m[1]);
+      if (el.offsetParent !== null && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden') ids.add(m[1]);
     }
     return Array.from(ids);
   }).then((arr) => new Set(arr.map(String)));
@@ -416,16 +432,24 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
       const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
       return txt === 'remove' || onclick.includes(`removeBookById(${id})`) || (onclick.includes('removeBookById(') && label.includes('remove'));
     };
+    const isVisible = (el: Element): boolean => {
+      const node = el as HTMLElement;
+      if (node.offsetParent === null) return false;
+      const style = getComputedStyle(node);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    };
+    // The voted span is hidden for unvoted books, so never click inside it
+    // unless it is actually visible.
     const span = document.querySelector(`#list_book_voted_${id}`);
-    if (span) {
+    if (span && isVisible(span)) {
       const a = Array.from(span.querySelectorAll('a,button')).find(isRemoveLink) as HTMLElement | undefined;
-      if (a) { a.click(); return true; }
+      if (a && isVisible(a)) { a.click(); return true; }
     }
     const row = document.querySelector(`tr[id="book_${id}"]`)
       || Array.from(document.querySelectorAll('tr.bookalike, tr[itemtype="http://schema.org/Book"]')).find((tr) => tr.querySelector(`a[href*="/book/show/${id}"]`) || tr.querySelector(`div.u-anchorTarget[id="${id}"]`));
     if (!row) return false;
     const a = Array.from(row.querySelectorAll('a,button')).find(isRemoveLink) as HTMLElement | undefined;
-    if (!a) return false;
+    if (!a || !isVisible(a)) return false;
     a.click();
     return true;
   }, String(bookId)).catch(() => false);
@@ -705,7 +729,8 @@ function printPlanReport(args: {
   if (plan.additions.length > 0) {
     console.log(chalk.cyan('\nPlanned additions (ISBN search):'));
     for (const a of plan.additions) {
-      console.log(` + #${a.targetRank} [${a.bookId}] ${a.title} | isbn=${a.preferredIsbn} | ${a.reasonText}`);
+      const via = a.source === 'listed_edition' ? ' | via=listed-edition' : '';
+      console.log(` + #${a.targetRank} [${a.bookId}] ${a.title} | isbn=${a.preferredIsbn}${via} | ${a.reasonText}`);
     }
   }
 
@@ -759,10 +784,6 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     const myVoteCount = plan.myVotedBookIds.size;
     if (plan.additions.length > 0 && myVoteCount >= 100 && removedCount === 0) {
       console.log(chalk.red(`\n❌ Aborting additions: detected ${myVoteCount} of your votes (>=100) and removed 0. Goodreads will not accept adds when at 100 votes. Fix vote detection / remove manually, then rerun.`));
-      return;
-    }
-    if (plan.additions.length > 0 && myVoteCount === 0) {
-      console.log(chalk.red(`\n❌ Aborting additions: detected 0 of your votes on this list but ${plan.additions.length} additions are planned. Refusing to add because the list may be at the 100-vote cap and/or vote detection is wrong. Fix detection before applying.`));
       return;
     }
 

@@ -115,6 +115,93 @@ describe('listVotePlan', () => {
     expect(plan.skippedMissingIsbn.map((s) => s.book.bookId)).toEqual(['3']);
   });
 
+  it('votes the listed edition instead of adding a duplicate edition of the same work', () => {
+    const targets = [book({ bookId: '1', workId: 'w1', ratings: 5000 })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (other edition)', workId: 'w1', votes: 20, position: 3, reportedRank: 3, isbn13: '9780000000090' },
+      ],
+      myVotedBookIds: new Set(['99']),
+      myVotesDetected: true,
+    });
+
+    expect(plan.additions).toEqual([
+      {
+        bookId: '90',
+        title: 'Book 1 (other edition)',
+        preferredIsbn: '9780000000090',
+        reasonText: 'ratings=5,000, avg=4.60',
+        targetRank: 1,
+        source: 'listed_edition',
+      },
+    ]);
+    expect(plan.additions.some((a) => a.bookId === '1')).toBe(false);
+    expect(plan.reorders).toEqual([]);
+  });
+
+  it('keeps the vote for the listed edition when it is already voted', () => {
+    const targets = [book({ bookId: '1', workId: 'w1' })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (other edition)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
+      ],
+      myVotedBookIds: new Set(['90']),
+      myVotesDetected: true,
+    });
+
+    expect(plan.additions).toEqual([]);
+    expect(plan.reorders).toEqual([
+      { bookId: '90', title: 'Book 1 (other edition)', desiredPosition: 1, currentPosition: 3 },
+    ]);
+    expect(plan.removals).toEqual([]);
+  });
+
+  it('removes extra votes for the same target work as duplicates', () => {
+    const targets = [book({ bookId: '1', workId: 'w1' })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (edition A)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
+        { bookId: '91', title: 'Book 1 (edition B)', workId: 'w1', votes: 1, position: 4, reportedRank: 4 },
+      ],
+      myVotedBookIds: new Set(['90', '91']),
+      myVotesDetected: true,
+    });
+
+    expect(plan.reorders.map((r) => r.bookId)).toEqual(['90']);
+    expect(plan.removals).toEqual([
+      { bookId: '91', title: 'Book 1 (edition B)', currentVotes: 1, reason: 'duplicate_work', safeToRemove: true },
+    ]);
+    expect(plan.additions).toEqual([]);
+  });
+
+  it('skips a listed edition with no ISBN rather than adding a duplicate', () => {
+    const targets = [book({ bookId: '1', workId: 'w1' })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (no isbn)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
+      ],
+      myVotedBookIds: new Set(['99']),
+      myVotesDetected: true,
+    });
+
+    expect(plan.additions).toEqual([]);
+    expect(plan.skippedMissingIsbn.map((s) => [s.book.bookId, s.reason])).toEqual([
+      ['1', 'listed_edition_missing_isbn'],
+    ]);
+  });
+
   it('marks removal unsafe when it would leave zero votes', () => {
     const plan = buildVoteActionPlan({
       year: 2026,
