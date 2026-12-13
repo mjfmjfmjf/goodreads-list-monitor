@@ -256,7 +256,7 @@ export interface PlannedRemoval {
   bookId: string;
   title?: string;
   currentVotes: number | null;
-  reason: 'not_in_target' | 'over_budget' | 'duplicate_work';
+  reason: 'not_in_target' | 'over_budget' | 'duplicate_work' | 'shared_work';
   safeToRemove: boolean; // false if removal would leave 0 votes
 }
 
@@ -292,7 +292,22 @@ export interface VoteActionPlan {
   notes: string[];
 }
 
-export function buildVoteActionPlan(args: {
+function otherVotesExcludingMine(book: ExistingListBook, myVotedBookIds: Set<string>): number {
+  const total = book.votes == null ? 0 : Math.max(0, Number(book.votes));
+  return Math.max(0, total - (myVotedBookIds.has(book.bookId) ? 1 : 0));
+}
+
+function listPosition(book: ExistingListBook | undefined): number {
+  const position = book?.position;
+  if (position == null || !Number.isFinite(position)) return Number.MAX_SAFE_INTEGER;
+  return position;
+}
+
+// Annual Best Books rule: only vote for works that are NOT already on the list.
+// A work where I am the sole voter is kept (removing it would drop the book);
+// a work with any other voter is skipped and my vote on it is removed, freeing
+// the slot for the next candidate in ratings order.
+function buildAnnualVoteActionPlan(args: {
   year: number;
   listId: string;
   targetBooks: TargetBook[];
@@ -301,6 +316,236 @@ export function buildVoteActionPlan(args: {
   myVotesDetected?: boolean;
   voteBudget?: number;
 }): VoteActionPlan {
+  const voteBudget = args.voteBudget ?? 100;
+  const existingById = new Map(args.existingBooks.map((b) => [b.bookId, b]));
+  const myVotedBookIds = args.myVotedBookIds ?? new Set<string>();
+  const notes: string[] = [];
+
+  if (!args.myVotesDetected) {
+    notes.push('My-vote detection not run (dry-run/HTTP mode or not available); removals are shown as candidates only, not executable.');
+  } else if (myVotedBookIds.size === 0) {
+    notes.push('My-vote detection ran: no my-voted books found on this list.');
+  }
+
+  // Index listed editions by work so eligibility is decided per work, not per edition.
+  const existingByWork = new Map<string, ExistingListBook[]>();
+  for (const book of args.existingBooks) {
+    const workId = book.workId ? String(book.workId) : '';
+    if (!workId) continue;
+    const entries = existingByWork.get(workId) ?? [];
+    entries.push(book);
+    existingByWork.set(workId, entries);
+  }
+
+  const workHasOtherVoters = (workId: string): boolean => {
+    const entries = existingByWork.get(workId);
+    if (!entries) return false;
+    return entries.some((entry) => otherVotesExcludingMine(entry, myVotedBookIds) > 0);
+  };
+
+  // My votes grouped by work. Only works where I am the sole voter are kept.
+  const myVotedByWork = new Map<string, ExistingListBook[]>();
+  const myVotesWithoutWork: ExistingListBook[] = [];
+  for (const bookId of myVotedBookIds) {
+    const book = existingById.get(bookId);
+    if (!book) continue;
+    const workId = book.workId ? String(book.workId) : '';
+    if (!workId) { myVotesWithoutWork.push(book); continue; }
+    const entries = myVotedByWork.get(workId) ?? [];
+    entries.push(book);
+    myVotedByWork.set(workId, entries);
+  }
+
+  const targetRankByWork = new Map<string, number>();
+  const targetByWork = new Map<string, TargetBook>();
+  for (let i = 0; i < args.targetBooks.length; i++) {
+    const target = args.targetBooks[i];
+    if (!target.workId || targetByWork.has(target.workId)) continue;
+    targetByWork.set(target.workId, target);
+    targetRankByWork.set(target.workId, i + 1);
+  }
+
+  const makeEditionTarget = (target: TargetBook | undefined, edition: ExistingListBook): TargetBook => ({
+    bookId: edition.bookId,
+    workId: target?.workId ?? (edition.workId ? String(edition.workId) : ''),
+    title: edition.title ?? target?.title ?? '',
+    author: target?.author ?? '',
+    year: target?.year ?? args.year,
+    avgRating: target?.avgRating ?? 0,
+    ratings: target?.ratings ?? 0,
+    isbn13: edition.isbn13 ?? null,
+    isbn10: edition.isbn10 ?? null,
+    preferredIsbn: pickPreferredIsbn(edition.isbn13, edition.isbn10),
+  });
+
+  interface SelectedVote {
+    edition: TargetBook;
+    rank: number;
+    keep: ExistingListBook | null; // null means the edition still has to be added
+  }
+
+  const selected: SelectedVote[] = [];
+  const overBudgetKeeps: ExistingListBook[] = [];
+  const keptIds = new Set<string>();
+  const duplicateKeeps = new Set<string>();
+
+  // 1) Keep one vote per work I already own where nobody else has voted.
+  for (const [workId, entries] of myVotedByWork) {
+    if (workHasOtherVoters(workId)) continue; // unnecessary vote; removed below
+    const sorted = [...entries].sort(
+      (a, b) => listPosition(a) - listPosition(b) || a.bookId.localeCompare(b.bookId),
+    );
+    const keep = sorted[0];
+    for (const extra of sorted.slice(1)) duplicateKeeps.add(extra.bookId);
+    keptIds.add(keep.bookId);
+    const target = targetByWork.get(workId);
+    selected.push({
+      edition: makeEditionTarget(target, keep),
+      rank: targetRankByWork.get(workId) ?? Number.MAX_SAFE_INTEGER,
+      keep,
+    });
+  }
+  // A vote whose work cannot be resolved is kept rather than risk dropping it.
+  for (const book of myVotesWithoutWork) {
+    if (keptIds.has(book.bookId)) continue;
+    keptIds.add(book.bookId);
+    const targetIndex = args.targetBooks.findIndex((t) => t.bookId === book.bookId || (book.workId && t.workId === book.workId));
+    selected.push({
+      edition: makeEditionTarget(targetIndex >= 0 ? args.targetBooks[targetIndex] : undefined, book),
+      rank: targetIndex >= 0 ? targetIndex + 1 : Number.MAX_SAFE_INTEGER,
+      keep: book,
+    });
+  }
+
+  // Keep the highest-ranked sole votes if they alone exceed the budget.
+  selected.sort((a, b) => a.rank - b.rank || a.edition.bookId.localeCompare(b.edition.bookId));
+  while (selected.length > voteBudget) {
+    const dropped = selected.pop()!;
+    if (dropped.keep) {
+      overBudgetKeeps.push(dropped.keep);
+      keptIds.delete(dropped.keep.bookId);
+    }
+  }
+
+  // 2) Fill the rest of the budget with the next works absent from the list.
+  const skipped: SkippedTarget[] = [];
+  for (let i = 0; i < args.targetBooks.length && selected.length < voteBudget; i++) {
+    const target = args.targetBooks[i];
+    const workId = target.workId ? String(target.workId) : '';
+    if (workId && existingByWork.has(workId)) continue; // already on the list
+    if (existingById.has(target.bookId)) continue; // exact edition already listed
+    if (!target.preferredIsbn) {
+      skipped.push({ book: target, reason: 'missing_isbn' });
+      continue;
+    }
+    selected.push({ edition: target, rank: i + 1, keep: null });
+  }
+
+  selected.sort((a, b) => a.rank - b.rank || a.edition.bookId.localeCompare(b.edition.bookId));
+
+  const votableTargets = selected.map((entry) => entry.edition);
+  const additions: PlannedAddition[] = [];
+  const reorders: PlannedReorder[] = [];
+  selected.forEach((entry, index) => {
+    const desiredPosition = index + 1;
+    if (entry.keep) {
+      reorders.push({
+        bookId: entry.edition.bookId,
+        title: entry.edition.title,
+        desiredPosition,
+        currentPosition: entry.keep.position,
+      });
+    } else {
+      additions.push({
+        bookId: entry.edition.bookId,
+        title: entry.edition.title,
+        preferredIsbn: entry.edition.preferredIsbn!,
+        reasonText: reasonTextForBook(entry.edition),
+        targetRank: desiredPosition,
+        source: 'target_edition',
+      });
+    }
+  });
+
+  // 3) Remove shared/duplicate/over-budget votes; never remove a sole vote we kept.
+  const removalCandidates: PlannedRemoval[] = [];
+  for (const bookId of myVotedBookIds) {
+    if (keptIds.has(bookId)) continue;
+    const book = existingById.get(bookId);
+    const workId = book?.workId ? String(book.workId) : '';
+    const shared = workId ? workHasOtherVoters(workId) : false;
+    const overBudget = overBudgetKeeps.some((b) => b.bookId === bookId);
+    const currentVotes = book?.votes ?? null;
+    let reason: PlannedRemoval['reason'];
+    let safeToRemove: boolean;
+    if (duplicateKeeps.has(bookId)) {
+      reason = 'duplicate_work';
+      safeToRemove = true;
+    } else if (shared) {
+      reason = 'shared_work';
+      safeToRemove = true;
+    } else if (overBudget) {
+      reason = 'over_budget';
+      safeToRemove = true;
+    } else {
+      reason = 'not_in_target';
+      safeToRemove = currentVotes !== null && currentVotes >= 2;
+    }
+    removalCandidates.push({ bookId, title: book?.title, currentVotes, reason, safeToRemove });
+  }
+  removalCandidates.sort((a, b) => (b.currentVotes ?? -1) - (a.currentVotes ?? -1) || a.bookId.localeCompare(b.bookId));
+
+  // Hard safety rule: at no point may a run remove every vote from the list.
+  if (myVotedBookIds.size > 0 && removalCandidates.length >= myVotedBookIds.size) {
+    let keepIndex = 0;
+    let keepPosition = Number.MAX_SAFE_INTEGER;
+    removalCandidates.forEach((removal, index) => {
+      const position = listPosition(existingById.get(removal.bookId));
+      if (position < keepPosition) { keepPosition = position; keepIndex = index; }
+    });
+    const held = removalCandidates.splice(keepIndex, 1)[0];
+    notes.push(`Holding back removal of [${held.bookId}] so at least one vote stays on the list.`);
+  }
+
+  const keptCount = selected.filter((entry) => entry.keep !== null).length;
+  const sharedRemovals = removalCandidates.filter((r) => r.reason === 'shared_work').length;
+  if (keptCount > 0) notes.push(`${keptCount} existing vote(s) kept where you are the only voter.`);
+  if (sharedRemovals > 0) {
+    notes.push(`${sharedRemovals} vote(s) on works with other voters are removed; those works are skipped and the slots go to the next candidates.`);
+  }
+  if (selected.length < voteBudget) {
+    notes.push(`Only ${selected.length} eligible ISBN-bearing/sole-vote work(s) found for a ${voteBudget}-vote budget.`);
+  }
+  if (skipped.length > 0) {
+    notes.push(`${skipped.length} absent candidate(s) skipped for a missing ISBN.`);
+  }
+
+  return {
+    year: args.year,
+    listId: args.listId,
+    targetBooks: args.targetBooks,
+    votableTargets,
+    skippedMissingIsbn: skipped,
+    existingById,
+    myVotedBookIds,
+    removals: removalCandidates,
+    additions,
+    reorders,
+    notes,
+  };
+}
+
+export function buildVoteActionPlan(args: {
+  year: number;
+  listId: string;
+  targetBooks: TargetBook[];
+  existingBooks: ExistingListBook[];
+  myVotedBookIds?: Set<string>;
+  myVotesDetected?: boolean;
+  voteBudget?: number;
+  annualEligibility?: boolean;
+}): VoteActionPlan {
+  if (args.annualEligibility) return buildAnnualVoteActionPlan(args);
   const voteBudget = args.voteBudget ?? 100;
   const base = buildVotePlan(args.year, args.listId, args.targetBooks, voteBudget);
   const existingById = new Map(args.existingBooks.map((b) => [b.bookId, b]));

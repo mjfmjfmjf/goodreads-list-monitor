@@ -115,91 +115,143 @@ describe('listVotePlan', () => {
     expect(plan.skippedMissingIsbn.map((s) => s.book.bookId)).toEqual(['3']);
   });
 
-  it('votes the listed edition instead of adding a duplicate edition of the same work', () => {
-    const targets = [book({ bookId: '1', workId: 'w1', ratings: 5000 })];
+  it('skips a work already voted by others and fills the slot with the next candidate', () => {
+    const targets = [
+      book({ bookId: '1', workId: 'w1' }),
+      book({ bookId: '2', workId: 'w2' }),
+      book({ bookId: '3', workId: 'w3' }),
+    ];
     const plan = buildVoteActionPlan({
       year: 2026,
       listId: '419830',
       targetBooks: targets,
       existingBooks: [
-        { bookId: '90', title: 'Book 1 (other edition)', workId: 'w1', votes: 20, position: 3, reportedRank: 3, isbn13: '9780000000090' },
-      ],
-      myVotedBookIds: new Set(['99']),
-      myVotesDetected: true,
-    });
-
-    expect(plan.additions).toEqual([
-      {
-        bookId: '90',
-        title: 'Book 1 (other edition)',
-        preferredIsbn: '9780000000090',
-        reasonText: 'ratings=5,000, avg=4.60',
-        targetRank: 1,
-        source: 'listed_edition',
-      },
-    ]);
-    expect(plan.additions.some((a) => a.bookId === '1')).toBe(false);
-    expect(plan.reorders).toEqual([]);
-  });
-
-  it('keeps the vote for the listed edition when it is already voted', () => {
-    const targets = [book({ bookId: '1', workId: 'w1' })];
-    const plan = buildVoteActionPlan({
-      year: 2026,
-      listId: '419830',
-      targetBooks: targets,
-      existingBooks: [
-        { bookId: '90', title: 'Book 1 (other edition)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
-      ],
-      myVotedBookIds: new Set(['90']),
-      myVotesDetected: true,
-    });
-
-    expect(plan.additions).toEqual([]);
-    expect(plan.reorders).toEqual([
-      { bookId: '90', title: 'Book 1 (other edition)', desiredPosition: 1, currentPosition: 3 },
-    ]);
-    expect(plan.removals).toEqual([]);
-  });
-
-  it('removes extra votes for the same target work as duplicates', () => {
-    const targets = [book({ bookId: '1', workId: 'w1' })];
-    const plan = buildVoteActionPlan({
-      year: 2026,
-      listId: '419830',
-      targetBooks: targets,
-      existingBooks: [
-        { bookId: '90', title: 'Book 1 (edition A)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
-        { bookId: '91', title: 'Book 1 (edition B)', workId: 'w1', votes: 1, position: 4, reportedRank: 4 },
+        { bookId: '90', title: 'Book 1 (listed edition)', workId: 'w1', votes: 5, position: 1, reportedRank: 1 },
+        { bookId: '91', workId: 'w2', votes: 1, position: 3, reportedRank: 3 },
       ],
       myVotedBookIds: new Set(['90', '91']),
       myVotesDetected: true,
+      voteBudget: 2,
+      annualEligibility: true,
     });
 
-    expect(plan.reorders.map((r) => r.bookId)).toEqual(['90']);
-    expect(plan.removals).toEqual([
-      { bookId: '91', title: 'Book 1 (edition B)', currentVotes: 1, reason: 'duplicate_work', safeToRemove: true },
+    expect(plan.votableTargets.map((b) => b.bookId)).toEqual(['91', '3']);
+    expect(plan.additions.map((a) => [a.bookId, a.targetRank])).toEqual([['3', 2]]);
+    expect(plan.reorders).toEqual([
+      { bookId: '91', title: 'Book 2', desiredPosition: 1, currentPosition: 3 },
     ]);
-    expect(plan.additions).toEqual([]);
+    expect(plan.removals).toEqual([
+      { bookId: '90', title: 'Book 1 (listed edition)', currentVotes: 5, reason: 'shared_work', safeToRemove: true },
+    ]);
+    expect(plan.notes.some((n) => n.includes('other voters'))).toBe(true);
   });
 
-  it('skips a listed edition with no ISBN rather than adding a duplicate', () => {
+  it('keeps a sole vote and fills the remaining budget with absent works', () => {
+    const targets = [book({ bookId: '1', workId: 'w1' }), book({ bookId: '2', workId: 'w2' })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', workId: 'w1', votes: 1, position: 3, reportedRank: 3 },
+      ],
+      myVotedBookIds: new Set(['90']),
+      myVotesDetected: true,
+      voteBudget: 2,
+      annualEligibility: true,
+    });
+
+    expect(plan.votableTargets.map((b) => b.bookId)).toEqual(['90', '2']);
+    expect(plan.reorders).toEqual([
+      { bookId: '90', title: 'Book 1', desiredPosition: 1, currentPosition: 3 },
+    ]);
+    expect(plan.additions.map((a) => [a.bookId, a.targetRank])).toEqual([['2', 2]]);
+    expect(plan.removals).toEqual([]);
+  });
+
+  it('does not add a second edition of a work already on the list, even without an ISBN', () => {
+    const targets = [book({ bookId: '1', workId: 'w1', isbn13: null, isbn10: null, preferredIsbn: null })];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (listed edition)', workId: 'w1', votes: 5, position: 3, reportedRank: 3 },
+      ],
+      myVotedBookIds: new Set(),
+      myVotesDetected: true,
+      annualEligibility: true,
+    });
+
+    expect(plan.additions).toEqual([]);
+    expect(plan.skippedMissingIsbn).toEqual([]);
+    expect(plan.reorders).toEqual([]);
+  });
+
+  it('removes extra sole votes for the same work and keeps one', () => {
     const targets = [book({ bookId: '1', workId: 'w1' })];
     const plan = buildVoteActionPlan({
       year: 2026,
       listId: '419830',
       targetBooks: targets,
       existingBooks: [
-        { bookId: '90', title: 'Book 1 (no isbn)', workId: 'w1', votes: 20, position: 3, reportedRank: 3 },
+        { bookId: '90', title: 'Book 1 (edition A)', workId: 'w1', votes: 1, position: 1, reportedRank: 1 },
+        { bookId: '91', title: 'Book 1 (edition B)', workId: 'w1', votes: 1, position: 2, reportedRank: 2 },
       ],
-      myVotedBookIds: new Set(['99']),
+      myVotedBookIds: new Set(['90', '91']),
       myVotesDetected: true,
+      voteBudget: 1,
+      annualEligibility: true,
     });
 
-    expect(plan.additions).toEqual([]);
-    expect(plan.skippedMissingIsbn.map((s) => [s.book.bookId, s.reason])).toEqual([
-      ['1', 'listed_edition_missing_isbn'],
+    expect(plan.votableTargets.map((b) => b.bookId)).toEqual(['90']);
+    expect(plan.removals).toEqual([
+      { bookId: '91', title: 'Book 1 (edition B)', currentVotes: 1, reason: 'duplicate_work', safeToRemove: true },
     ]);
+  });
+
+  it('never plans removal of every vote on the list', () => {
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: [],
+      existingBooks: [
+        { bookId: '90', title: 'Shared A', workId: 'w1', votes: 5, position: 2, reportedRank: 2 },
+        { bookId: '91', title: 'Shared B', workId: 'w2', votes: 9, position: 1, reportedRank: 1 },
+      ],
+      myVotedBookIds: new Set(['90', '91']),
+      myVotesDetected: true,
+      voteBudget: 100,
+      annualEligibility: true,
+    });
+
+    // 91 is best-ranked and is held back, so one vote always remains.
+    expect(plan.removals.map((r) => r.bookId)).toEqual(['90']);
+    expect(plan.notes.some((n) => n.includes('at least one vote stays'))).toBe(true);
+  });
+
+  it('does not spend budget on absent candidates with no ISBN', () => {
+    const targets = [
+      book({ bookId: '1', workId: 'w1' }),
+      book({ bookId: '2', workId: 'w2', isbn13: null, isbn10: null, preferredIsbn: null }),
+      book({ bookId: '3', workId: 'w3' }),
+      book({ bookId: '4', workId: 'w4' }),
+    ];
+    const plan = buildVoteActionPlan({
+      year: 2026,
+      listId: '419830',
+      targetBooks: targets,
+      existingBooks: [
+        { bookId: '90', title: 'Book 1 (listed edition)', workId: 'w1', votes: 5, position: 1, reportedRank: 1 },
+      ],
+      myVotedBookIds: new Set(['90']),
+      myVotesDetected: true,
+      voteBudget: 2,
+      annualEligibility: true,
+    });
+
+    expect(plan.votableTargets.map((b) => b.bookId)).toEqual(['3', '4']);
+    expect(plan.skippedMissingIsbn.map((s) => s.book.bookId)).toEqual(['2']);
   });
 
   it('marks removal unsafe when it would leave zero votes', () => {

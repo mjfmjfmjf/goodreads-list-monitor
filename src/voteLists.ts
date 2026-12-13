@@ -697,12 +697,12 @@ function printPlanReport(args: {
   console.log(chalk.white(`List: ${args.listId} (${args.listTitle || 'unknown title'}) year=${args.year}`));
   console.log(chalk.gray(`Read: ${args.pagesRead} page(s), ${args.booksSeen} book row(s) seen this run`));
   console.log(chalk.gray(`Target qualifying works: ${plan.targetBooks.length}`));
-  console.log(chalk.gray(`ISBN-votable targets (cap ${plan.votableTargets.length}/${100}): ${plan.votableTargets.length}`));
-  console.log(chalk.gray(`Missing ISBN (skipped pass 1): ${plan.skippedMissingIsbn.length}`));
+  console.log(chalk.gray(`Votes planned (across additions + kept votes): ${plan.votableTargets.length}/100`));
+  console.log(chalk.gray(`Missing ISBN (skipped candidates): ${plan.skippedMissingIsbn.length}`));
   console.log(chalk.gray(`Existing active list books in DB: ${plan.existingById.size}`));
   console.log(chalk.gray(`Planned additions: ${plan.additions.length}`));
   console.log(chalk.gray(`Planned removals (my-vote candidates): ${plan.removals.length}`));
-  console.log(chalk.gray(`Planned reorders (existing targets): ${plan.reorders.length}`));
+  console.log(chalk.gray(`Kept existing votes (reordered): ${plan.reorders.length}`));
 
   if (plan.notes.length > 0) {
     console.log(chalk.yellow('\nNotes:'));
@@ -749,14 +749,28 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     console.log(chalk.cyan.bold('\n=== APPLYING VOTE MUTATIONS ==='));
     console.log(chalk.yellow('Safety: 500-1500ms delay after each add/remove/reorder command. Removals only when safe (would not leave 0 votes).'));
 
-    // 1) Removals (safe only), highest-voter first.
-    const safeRemovals = plan.removals.filter((r) => r.safeToRemove);
+    // 1) Removals (safe only), bottom-up so positions stay stable.
+    const myVoteCount = plan.myVotedBookIds.size;
+    const maxRemovals = myVoteCount > 0 ? myVoteCount - 1 : 0;
+    const removalPosition = (bookId: string): number => {
+      const position = plan.existingById.get(bookId)?.position;
+      return position == null || !Number.isFinite(position) ? -1 : position;
+    };
+    // Bottom-up: removing a later row does not shift the page/position of the
+    // earlier rows we still need to remove.
+    const safeRemovals = plan.removals
+      .filter((r) => r.safeToRemove)
+      .sort((a, b) => removalPosition(b.bookId) - removalPosition(a.bookId));
     const unsafeRemovals = plan.removals.filter((r) => !r.safeToRemove);
     if (unsafeRemovals.length > 0) {
       console.log(chalk.yellow(`Skipping ${unsafeRemovals.length} unsafe removal(s) (would leave 0 votes): ${unsafeRemovals.map((r) => r.bookId).join(', ')}`));
     }
     let removedCount = 0;
     for (const removal of safeRemovals) {
+      if (myVoteCount > 0 && removedCount >= maxRemovals) {
+        console.log(chalk.yellow(`  Stopping removals: keeping at least one of your ${myVoteCount} vote(s) on the list.`));
+        break;
+      }
       const startedAt = Date.now();
       const pos = plan.existingById.get(removal.bookId)?.position;
       const pageNum = pos && pos > 0 ? Math.ceil(pos / 100) : 1;
@@ -781,7 +795,6 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     }
 
     // Guard: Goodreads caps at 100 votes/list. If no slots freed and list is full, adding will fail.
-    const myVoteCount = plan.myVotedBookIds.size;
     if (plan.additions.length > 0 && myVoteCount >= 100 && removedCount === 0) {
       console.log(chalk.red(`\n❌ Aborting additions: detected ${myVoteCount} of your votes (>=100) and removed 0. Goodreads will not accept adds when at 100 votes. Fix vote detection / remove manually, then rerun.`));
       return;
@@ -892,6 +905,7 @@ async function runOne(
     myVotedBookIds,
     myVotesDetected: apply,
     voteBudget: 100,
+    annualEligibility: options.annualLists === true,
   });
   printPlanReport({ year, listId, listTitle: read.title, pagesRead: read.pagesRead, booksSeen: read.booksSeen, plan, apply });
 

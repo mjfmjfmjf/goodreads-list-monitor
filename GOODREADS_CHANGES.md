@@ -3,6 +3,21 @@
 Record whenever Goodreads changes a page in a way that forces a code change.
 Newest entry on top. Timestamp format: `YYYY/MM/DD HH:MM` (local time).
 
+## 2026/12/13 10:58 — List page: hidden voted span; annual voter skips listed works
+
+Not a site change. List rows render `<span id="list_book_voted_<id>"
+style="display:none">` for **every** book and only show it for books the
+logged-in user voted for. The HTML fallback counted the hidden template span,
+so every list book looked voted; the remove fallback could also click the hidden
+"remove" link and report success. Fix: `detectMyVotedBookIdsFromHtml()` counts
+only visible voted spans, and the DOM/remove paths require visibility.
+
+The annual Best Books voter now applies the list-level rule: a work already on
+the list (voted by anyone else, or with `votes >= 2`) is skipped and the user's
+vote on it is removed, freeing the slot for the next candidate in ratings order.
+Works where the user is the sole voter are kept, and a run never removes every
+vote from a list. No throttling/pacing change.
+
 ## 2026/11/25 19:35 — List page: decorative next_page label caused phantom empty pages
 
 Not a confirmed site change — pagination-rule divergence found while diagnosing
