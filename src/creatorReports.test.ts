@@ -12,6 +12,7 @@ import {
   renderCapturedReport,
   renderPersonalListExclusionIntro,
   renderYearInBooksReport,
+  renderLifeInBooksReport,
   shouldSyncLiveForYear,
 } from './creatorReports.ts';
 
@@ -90,6 +91,18 @@ describe('creator reports', () => {
     await renderYearInBooksReport('2025', run, new Date('2026-11-27T12:00:00Z'));
 
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs Life in Books with live catch-up so the latest read is current', async () => {
+    const run = vi.fn(async (options?: { live?: boolean }) => {
+      expect(options).toEqual({ live: true });
+      console.log('   Most recent: A December Book by Someone (2026/12/01)');
+    });
+
+    const html = await renderLifeInBooksReport(run);
+
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(html).toContain('Most recent: A December Book by Someone (2026/12/01)');
   });
 
   const libraryEntry = (over: Partial<LibraryEntry>): LibraryEntry => ({

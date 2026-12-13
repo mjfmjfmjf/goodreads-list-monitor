@@ -14,15 +14,24 @@ import {
   buildVoteActionPlan,
   reasonTextForBook,
   selectTargetBooksForYear,
+  selectAnnualTargetBooksForYears,
   type ExistingListBook,
+  type TargetBook,
 } from './listVotePlan.ts';
+import {
+  loadAnnualListEntries,
+  parseYearSelection,
+  resolveAnnualListTargets,
+} from './annualLists.ts';
 
 export interface VoteListsOptions {
   year?: string | number;
+  years?: string;
   list?: string;
   dryRun?: boolean;
   apply?: boolean;
   all?: boolean;
+  annualLists?: boolean;
   minAvg?: string | number;
   minRatings?: string | number;
 }
@@ -217,8 +226,16 @@ async function readListNormally(context: BrowserContext, listId: string): Promis
 
       // collect my votes while we already have the page loaded
       try {
-        const found = await detectMyVotedBookIds(page);
-        for (const id of found) myVotedBookIds.add(id);
+        const foundDom = await detectMyVotedBookIds(page);
+        const foundHtml = detectMyVotedBookIdsFromHtml(html);
+        // Only keep IDs that are actually books on this list page (avoids sidebar/right-nav leakage).
+        const pageBookIds = new Set(parsed.books.map((b) => String(b.bookId)));
+        let added = 0;
+        for (const id of foundDom) { if (pageBookIds.has(id)) { myVotedBookIds.add(id); added++; } }
+        for (const id of foundHtml) { if (pageBookIds.has(id)) { myVotedBookIds.add(id); added++; } }
+        if (foundDom.size === 0 && foundHtml.size > 0) {
+          console.log(chalk.gray(`   (vote detection: DOM=0 HTML=${foundHtml.size} on page ${pageNum}; using HTML fallback, ${[...foundHtml].filter((id)=>pageBookIds.has(id)).length} on-page)`));
+        }
       } catch {
         // best-effort
       }
@@ -275,7 +292,19 @@ function mutationDelayMs(): number {
 }
 
 async function mutationDelay(): Promise<void> {
-  await sleep(mutationDelayMs());
+  const ms = mutationDelayMs();
+  console.log(chalk.gray(`    (sleep ${(ms/1000).toFixed(2)}s)`));
+  await sleep(ms);
+}
+
+function detectMyVotedBookIdsFromHtml(html: string): Set<string> {
+  const ids = new Set<string>();
+  // Voted-state span is rendered for books the logged-in user has voted for.
+  // This is the most reliable signal (present in page source; no JS timing dependency).
+  for (const m of html.matchAll(/id=["']list_book_voted_(\d+)["']/g)) ids.add(m[1]);
+  // Older markup: explicit removeBookById onclick.
+  for (const m of html.matchAll(/removeBookById\((\d+)\)/g)) ids.add(m[1]);
+  return ids;
 }
 
 async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
@@ -290,6 +319,8 @@ async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
       if (!m) continue;
       const text = (span.textContent || '').toLowerCase();
       if (text.includes('added to your list')) ids.add(m[1]);
+      // Presence of the voted span itself is also a strong signal.
+      else ids.add(m[1]);
     }
 
     // Hidden vote button means already voted.
@@ -341,6 +372,7 @@ async function detectMyVotedBookIds(page: Page): Promise<Set<string>> {
 
 async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
   // Known modern markup: <span id="list_book_voted_<id>"> ... <a ...>remove</a> ...</span>
+  // This is the in-book-row "remove" link (not the right-nav X).
   const byVotedSpan = page.locator(`#list_book_voted_${bookId} a`).filter({ hasText: /^remove$/i }).first();
   if ((await byVotedSpan.count()) > 0) {
     const visible = await byVotedSpan.isVisible().catch(() => false);
@@ -351,8 +383,11 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
     }
   }
 
-  // Prefer specific onclick (older markup).
-  const byOnclick = page.locator(`a[onclick*="removeBookById(${bookId})"]`).first();
+  // Prefer specific onclick (older markup), scoped to the book row to avoid
+  // matching a right-nav/sidebar control.
+  const byOnclick = page.locator(
+    `tr[id="book_${bookId}"] a[onclick*="removeBookById(${bookId})"], tr.bookalike:has(a[href*="/book/show/${bookId}"]) a[onclick*="removeBookById(${bookId})"]`
+  ).first();
   if ((await byOnclick.count()) > 0) {
     const visible = await byOnclick.isVisible().catch(() => false);
     if (visible) {
@@ -362,9 +397,10 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
     }
   }
 
-  // Fallback: "remove" / X control in row.
+  // Fallback: "remove" link in the book row itself. Do NOT click generic "x/×"
+  // controls (those can be the right-nav/sidebar remove control).
   const byRow = page.locator(
-    `tr[id="book_${bookId}"] a:has-text("remove"), tr[id="book_${bookId}"] a:has-text("×"), tr.bookalike:has(a[href*="/book/show/${bookId}"]) a:has-text("remove")`
+    `tr[id="book_${bookId}"] a:has-text("remove"), tr.bookalike:has(a[href*="/book/show/${bookId}"]) a:has-text("remove")`
   ).first();
   if ((await byRow.count()) > 0 && await byRow.isVisible().catch(() => false)) {
     await byRow.click();
@@ -372,25 +408,23 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
     return true;
   }
 
-  // Last resort: JS click.
+  // Last resort: JS click, scoped to the book's own voted span / row.
   const clicked = await page.evaluate((id) => {
+    const isRemoveLink = (el: Element): boolean => {
+      const txt = (el.textContent || '').trim().toLowerCase();
+      const onclick = (el.getAttribute('onclick') || '');
+      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
+      return txt === 'remove' || onclick.includes(`removeBookById(${id})`) || (onclick.includes('removeBookById(') && label.includes('remove'));
+    };
     const span = document.querySelector(`#list_book_voted_${id}`);
     if (span) {
-      const a = Array.from(span.querySelectorAll('a,button')).find((el) => {
-        const txt = (el.textContent || '').trim().toLowerCase();
-        return txt === 'remove' || txt === 'x' || txt === '×';
-      }) as HTMLElement | undefined;
+      const a = Array.from(span.querySelectorAll('a,button')).find(isRemoveLink) as HTMLElement | undefined;
       if (a) { a.click(); return true; }
     }
     const row = document.querySelector(`tr[id="book_${id}"]`)
       || Array.from(document.querySelectorAll('tr.bookalike, tr[itemtype="http://schema.org/Book"]')).find((tr) => tr.querySelector(`a[href*="/book/show/${id}"]`) || tr.querySelector(`div.u-anchorTarget[id="${id}"]`));
     if (!row) return false;
-    const a = Array.from(row.querySelectorAll('a,button')).find((el) => {
-      const txt = (el.textContent || '').trim().toLowerCase();
-      const onclick = (el.getAttribute('onclick') || '');
-      const label = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
-      return txt === 'remove' || txt === 'x' || txt === '×' || onclick.includes(`removeBookById(${id})`) || (onclick.includes('removeBookById(') && label.includes('remove'));
-    }) as HTMLElement | undefined;
+    const a = Array.from(row.querySelectorAll('a,button')).find(isRemoveLink) as HTMLElement | undefined;
     if (!a) return false;
     a.click();
     return true;
@@ -698,12 +732,27 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     }
     let removedCount = 0;
     for (const removal of safeRemovals) {
-      console.log(chalk.gray(`  remove [${removal.bookId}] ${removal.title ?? ''} (votes=${removal.currentVotes ?? '?'})`));
-      await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(1200);
-      const ok = await removeVoteForBook(page, removal.bookId);
-      if (ok) { removedCount++; console.log(chalk.green(`    [ok] removed ${removal.bookId}`)); }
-      else console.log(chalk.yellow(`    [skip] could not remove ${removal.bookId} (not found/visible)`));
+      const startedAt = Date.now();
+      const pos = plan.existingById.get(removal.bookId)?.position;
+      const pageNum = pos && pos > 0 ? Math.ceil(pos / 100) : 1;
+      console.log(chalk.gray(`  remove [${removal.bookId}] ${removal.title ?? ''} (votes=${removal.currentVotes ?? '?'}, page=${pageNum})`));
+      try {
+        await page.goto(listUrl(listId, pageNum), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+        await page.waitForTimeout(1200);
+        let ok = await removeVoteForBook(page, removal.bookId);
+        if (!ok && pageNum !== 1) {
+          // Fallback: try page 1 in case position is stale.
+          await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+          await page.waitForTimeout(1200);
+          ok = await removeVoteForBook(page, removal.bookId);
+        }
+        const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
+        if (ok) { removedCount++; console.log(chalk.green(`    [ok] removed ${removal.bookId} (${elapsedS}s)`)); }
+        else console.log(chalk.yellow(`    [skip] could not remove ${removal.bookId} (not found/visible on page ${pageNum}, ${elapsedS}s)`));
+      } catch (err: any) {
+        const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
+        console.log(chalk.yellow(`    [error] remove failed for ${removal.bookId}, continuing: ${String(err?.message || err).slice(0, 160)} (${elapsedS}s)`));
+      }
     }
 
     // Guard: Goodreads caps at 100 votes/list. If no slots freed and list is full, adding will fail.
@@ -721,20 +770,36 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     let addedCount = 0;
     let addSkipped = 0;
     let addErrors = 0;
+    let consecutiveAddFailures = 0;
     for (const addition of plan.additions) {
+      const startedAt = Date.now();
       console.log(chalk.gray(`  add #${addition.targetRank} [${addition.bookId}] ${addition.title} isbn=${addition.preferredIsbn}`));
       try {
         const result = await addBookByIsbn(page, listId, addition.preferredIsbn);
+        const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (result.ok) {
           addedCount++;
-          console.log(chalk.green(`    [ok] added (${result.reason})`));
+          consecutiveAddFailures = 0;
+          console.log(chalk.green(`    [ok] added (${result.reason}, ${elapsedS}s)`));
         } else {
           addSkipped++;
-          console.log(chalk.yellow(`    [skip] ${result.reason}`));
+          consecutiveAddFailures++;
+          console.log(chalk.yellow(`    [skip] ${result.reason} (${elapsedS}s)`));
+          const noConfirm = /no confirmation/i.test(result.reason);
+          if (noConfirm || consecutiveAddFailures >= 2) {
+            console.log(chalk.red(`    ⛔ Stopping additions: ${noConfirm ? 'vote click was not confirmed (possible 100-vote cap / Goodreads rejected add)' : `${consecutiveAddFailures} consecutive add failures`}. Verify list state before rerunning.`));
+            break;
+          }
         }
       } catch (err: any) {
         addErrors++;
-        console.log(chalk.yellow(`    [error] continuing: ${String(err?.message || err).slice(0, 160)}`));
+        consecutiveAddFailures++;
+        const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
+        console.log(chalk.yellow(`    [error] ${String(err?.message || err).slice(0, 160)} (${elapsedS}s)`));
+        if (consecutiveAddFailures >= 2) {
+          console.log(chalk.red(`    ⛔ Stopping additions after ${consecutiveAddFailures} consecutive failures. Verify list state before rerunning.`));
+          break;
+        }
       }
     }
     console.log(chalk.cyan(`  additions: ok=${addedCount} skipped=${addSkipped} errors=${addErrors}`));
@@ -763,10 +828,17 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
   }
 }
 
-async function runOne(context: BrowserContext | null, year: number, listId: string, options: VoteListsOptions): Promise<void> {
+async function runOne(
+  context: BrowserContext | null,
+  year: number,
+  listId: string,
+  options: VoteListsOptions,
+  annualTargets?: TargetBook[],
+): Promise<void> {
   const apply = options.apply === true;
   const dryRun = !apply;
-  console.log(chalk.cyan.bold(`\n📋 vote-lists: year=${year} list=${listId} ${apply ? 'APPLY' : 'dryRun=true'}`));
+  const label = options.annualLists ? 'vote-year-lists' : 'vote-lists';
+  console.log(chalk.cyan.bold(`\n📋 ${label}: year=${year} list=${listId} ${apply ? 'APPLY' : 'dryRun=true'}`));
 
   // Read list (HTTP for dry-run, Playwright for apply).
   let read: { title: string; pagesRead: number; booksSeen: number; myVotedBookIds?: Set<string> };
@@ -780,7 +852,7 @@ async function runOne(context: BrowserContext | null, year: number, listId: stri
 
   const existingBooks = loadExistingListBooks(listId);
   console.log(chalk.gray(`   Loaded ${existingBooks.length} existing list book(s) from DB; selecting ${year} targets...`));
-  const targetBooks = selectTargetBooksForYear({
+  const targetBooks = annualTargets ?? selectTargetBooksForYear({
     year,
     minAvg: options.minAvg !== undefined ? Number(options.minAvg) : 4.5,
     minRatings: options.minRatings !== undefined ? Number(String(options.minRatings).replace(/,/g, '')) : 1000,
@@ -813,26 +885,44 @@ export async function runVoteLists(options: VoteListsOptions = {}): Promise<void
   const apply = options.apply === true;
   const dryRun = !apply;
   const started = Date.now();
-  const mappings = options.all
-    ? [...HIGHEST_RATED_YEAR_LISTS].sort((a, b) => a.year - b.year)
-    : (() => {
-        if (options.year !== undefined) {
-          const year = Number(options.year);
-          const found = HIGHEST_RATED_YEAR_LISTS.find((m) => m.year === year);
-          if (!found) throw new Error(`No configured list mapping for year ${year}`);
-          return [found];
-        }
-        if (options.list) {
-          const listId = parseListInput(String(options.list));
-          const found = HIGHEST_RATED_YEAR_LISTS.find((m) => m.listId === listId);
-          return [{ year: found?.year ?? 0, listId }];
-        }
-        throw new Error('Provide --year <YYYY>, --list <id|url>, or --all');
-      })();
+  let mappings: Array<{ year: number; listId: string }>;
+  let annualTargets: Map<number, TargetBook[]> | null = null;
 
-  console.log(chalk.cyan.bold(`\n🗳️  vote-lists (ISBN pass 1, ${dryRun ? 'DRY RUN' : 'APPLY'})`));
+  if (options.annualLists) {
+    if (options.list) throw new Error('--list is not supported with the annual-list voter');
+    if (options.years !== undefined && options.year !== undefined) {
+      throw new Error('Use either --year or --years, not both');
+    }
+    const entries = loadAnnualListEntries();
+    const yearSpec = options.years ?? (options.year !== undefined ? String(options.year) : undefined);
+    const years = parseYearSelection(yearSpec, options.all === true, entries);
+    console.log(chalk.gray(`   Annual lists: ${years.length} year(s) (${years[0]}..${years[years.length - 1]})`));
+    const targets = await resolveAnnualListTargets(entries, years);
+    mappings = targets.map((target) => ({ year: target.year, listId: target.listId }));
+    console.log(chalk.gray('   Selecting English works in Top Rated by Year order (ratings desc, ISBN-only pass)...'));
+    annualTargets = selectAnnualTargetBooksForYears(years);
+  } else {
+    mappings = options.all
+      ? [...HIGHEST_RATED_YEAR_LISTS].sort((a, b) => a.year - b.year)
+      : (() => {
+          if (options.year !== undefined) {
+            const year = Number(options.year);
+            const found = HIGHEST_RATED_YEAR_LISTS.find((m) => m.year === year);
+            if (!found) throw new Error(`No configured list mapping for year ${year}`);
+            return [found];
+          }
+          if (options.list) {
+            const listId = parseListInput(String(options.list));
+            const found = HIGHEST_RATED_YEAR_LISTS.find((m) => m.listId === listId);
+            return [{ year: found?.year ?? 0, listId }];
+          }
+          throw new Error('Provide --year <YYYY>, --list <id|url>, or --all');
+        })();
+  }
+
+  console.log(chalk.cyan.bold(`\n🗳️  ${options.annualLists ? 'vote-year-lists (annual Best Books, ratings order)' : 'vote-lists (ISBN pass 1)'} (${dryRun ? 'DRY RUN' : 'APPLY'})`));
   console.log(chalk.gray(dryRun
-    ? '   Reads list pages via HTTP (no Playwright), refreshes DB metadata/books, then computes target + vote plan.'
+    ? `   Reads list pages via HTTP (no Playwright), refreshes DB metadata/books, then computes target + vote plan${options.annualLists ? ' in ratings order' : ''}.`
     : '   Uses Playwright (logged-in profile) to read list, detect your votes, and apply add/remove/reorder mutations.'));
 
   let context: BrowserContext | null = null;
@@ -853,7 +943,7 @@ export async function runVoteLists(options: VoteListsOptions = {}): Promise<void
     }
 
     for (const mapping of mappings) {
-      await runOne(context, mapping.year, mapping.listId, { ...options, dryRun, apply });
+      await runOne(context, mapping.year, mapping.listId, { ...options, dryRun, apply }, annualTargets?.get(mapping.year));
     }
   } catch (err) {
     hadError = true;

@@ -119,6 +119,7 @@
     "books-without-work-id": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts books-without-work-id",
     "publish-site": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts publish-site",
     "vote-lists": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts vote-lists",
+  "vote-year-lists": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts vote-year-lists",
     "tag-year-histogram": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts tag-year-histogram",
     "walk-tag-books": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts walk-tag-books",
     "walk-new-tags": "NODE_OPTIONS='--loader ts-node/esm --no-warnings' node src/index.ts walk-new-tags",

@@ -64,10 +64,16 @@ describe('starBucket', () => {
     expect(starBucket(3)).toBe(3);
     expect(starBucket(5)).toBe(5);
   });
-  it('rounds fractional ratings to the nearest whole star', () => {
-    expect(starBucket(3.75)).toBe(4);
-    expect(starBucket(4.25)).toBe(4);
-    expect(starBucket(4.75)).toBe(5);
+  it('keeps quarter-star ratings in their own bucket', () => {
+    expect(starBucket(3.75)).toBe(3.75);
+    expect(starBucket(4.25)).toBe(4.25);
+    expect(starBucket(4.75)).toBe(4.75);
+    expect(starBucket(4.5)).toBe(4.5);
+  });
+  it('rounds arbitrary values to the nearest quarter star', () => {
+    expect(starBucket(4.1)).toBe(4);
+    expect(starBucket(4.2)).toBe(4.25);
+    expect(starBucket(4.6)).toBe(4.5);
   });
 });
 
@@ -96,23 +102,23 @@ describe('topStarLevel', () => {
 });
 
 describe('renderRatings', () => {
-  it('buckets fractional ratings into a whole-star histogram but keeps the exact average', () => {
+  it('keeps quarter- and half-star ratings in the histogram and exact average', () => {
     chalk.level = 0;
     const lines = renderRatings([entry('5'), entry('3.75'), entry('4'), entry('2')]);
     const starLine = lines[0];
     expect(starLine).toContain('1 five-star');
-    expect(starLine).toContain('2 four-stars');
+    expect(starLine).toContain('1 four-star');
+    expect(starLine).toContain('1 3.75-star');
     expect(starLine).toContain('1 two-star'); // rating '2' stays in the two-star bucket
-    expect(starLine).not.toContain('one-star');
-    expect(starLine).not.toContain('3.75');
     // (5 + 3.75 + 4 + 2) / 4 = 3.6875
     expect(lines.some(l => l.includes('Average rating: 3.69'))).toBe(true);
   });
-  it('shows a lone quarter rating as a four-star bucket', () => {
+  it('shows half-star ratings as their own bucket', () => {
     chalk.level = 0;
-    const lines = renderRatings([entry('3.75')]);
-    expect(lines[0]).toContain('1 four-star');
-    expect(lines.some(l => l.includes('Average rating: 3.75'))).toBe(true);
+    const lines = renderRatings([entry('4.5'), entry('4.25')]);
+    expect(lines[0]).toContain('1 4.5-star');
+    expect(lines[0]).toContain('1 4.25-star');
+    expect(lines.some(l => l.includes('Average rating: 4.38'))).toBe(true);
   });
 });
 

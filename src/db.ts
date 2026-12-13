@@ -803,7 +803,8 @@ function initSchema(db: Database.Database) {
       currently_reading INTEGER,
       to_read INTEGER,
       editions_count INTEGER,
-      scraped_at TEXT NOT NULL
+      scraped_at TEXT NOT NULL,
+      first_seen TEXT
     );
 
     CREATE TABLE IF NOT EXISTS author_sitemap_files (
@@ -983,6 +984,16 @@ function initSchema(db: Database.Database) {
   }
   if (!bookPageCols.some((c: any) => c.name === 'ratings_total')) {
     db.exec('ALTER TABLE book_page ADD COLUMN ratings_total INTEGER');
+  }
+  if (!bookPageCols.some((c: any) => c.name === 'first_seen')) {
+    // Capture when we first scraped a book page. Existing rows predate the
+    // column; backfill from scraped_at (the only timestamp we have).
+    db.exec('ALTER TABLE book_page ADD COLUMN first_seen TEXT');
+    db.exec(`
+      UPDATE book_page
+      SET first_seen = scraped_at
+      WHERE first_seen IS NULL AND scraped_at IS NOT NULL
+    `);
   }
   const authorCols = db.prepare('PRAGMA table_info(authors)').all() as any[];
   if (!authorCols.some((c: any) => c.name === 'catalog_pages')) {

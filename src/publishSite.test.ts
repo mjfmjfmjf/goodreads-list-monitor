@@ -11,6 +11,7 @@ vi.hoisted(() => {
 
 import { closeDb, getDb } from './db.ts';
 import { loadBooksAddedBuckets } from './booksAddedHistogram.ts';
+import { loadBookPagesAddedBuckets } from './bookPagesAddedHistogram.ts';
 import { loadAuthorArrivalBuckets } from './authorArrivalHistogram.ts';
 import {
   ABOUT_REPORT,
@@ -161,6 +162,7 @@ import {
   renderPage,
   renderPageCountPage,
   renderBooksAddedPage,
+  renderBookDetailsAddedPage,
   renderAuthorsAddedPage,
   renderDatasetJsonLd,
   renderPublicationYearsPage,
@@ -2827,7 +2829,7 @@ describe('static publish', () => {
         'review ratio:',
         'avg rating:',
         'avg rating hist:',
-        'discovered:',
+        'recently discovered:',
       ]) {
         expect(section, `${heading} needs the ${label} group`).toContain(
           `<span class="nav-group-label">${label}</span>`,
@@ -4339,6 +4341,49 @@ describe('static publish', () => {
     expect(html).toContain('last_updated - 1 day');
   });
 
+  it('builds book-details-added buckets with per-bucket median ratings', () => {
+    const db = getDb();
+    const insBook = db.prepare(
+      'INSERT INTO books (id, title, author, ratings, first_seen, last_updated) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    const insPage = db.prepare(
+      'INSERT INTO book_page (book_id, scraped_at, first_seen) VALUES (?, ?, ?)',
+    );
+    const books = [
+      ['bp0', 10],
+      ['bp1', 30],
+      ['bp2', 20],
+      ['bp3', 100],
+      ['bp4', 300],
+    ] as const;
+    for (const [id, ratings] of books) {
+      insBook.run(id, id, 'X', ratings, '2026-09-05T00:00:00.000Z', '2026-09-05T00:00:00.000Z');
+    }
+    insPage.run('bp0', '2026-09-05T01:00:00.000Z', '2026-09-05T01:00:00.000Z');
+    insPage.run('bp1', '2026-09-05T02:00:00.000Z', '2026-09-05T02:00:00.000Z');
+    insPage.run('bp2', '2026-09-05T03:00:00.000Z', '2026-09-05T03:00:00.000Z');
+    insPage.run('bp3', '2026-09-06T01:00:00.000Z', '2026-09-06T01:00:00.000Z');
+    insPage.run('bp4', '2026-09-06T02:00:00.000Z', '2026-09-06T02:00:00.000Z');
+
+    try {
+      const summary = loadBookPagesAddedBuckets({ days: 2, todayIso: '2026-09-06' });
+      expect(summary.buckets.map((b) => b.label)).toEqual(['2026-09-05', '2026-09-06']);
+      // Day 1: [10, 20, 30] -> median 20. Day 2: [100, 300] -> median 200.
+      expect(summary.buckets[0]).toMatchObject({ added: 3, avgRatings: 20, medianRatings: 20, maxRatings: 30 });
+      expect(summary.buckets[1]).toMatchObject({ added: 2, avgRatings: 200, medianRatings: 200, maxRatings: 300 });
+
+      const html = renderBookDetailsAddedPage(summary);
+      expect(html).toContain('<th class="num">Median rating</th>');
+      expect(html).toContain(
+        '<td>2026-09-05</td><td class="num">3</td><td class="num">3</td><td class="num">60.0%</td><td class="num">20</td><td class="num">20</td><td class="num">30</td>',
+      );
+      expect(html).toContain('Avg rating / median rating / max rating');
+    } finally {
+      db.prepare("DELETE FROM book_page WHERE book_id IN ('bp0', 'bp1', 'bp2', 'bp3', 'bp4')").run();
+      db.prepare("DELETE FROM books WHERE id IN ('bp0', 'bp1', 'bp2', 'bp3', 'bp4')").run();
+    }
+  });
+
   it('builds authors-added buckets from authors.first_seen like authorHist --by day', () => {
     const db = getDb();
     const ins = db.prepare(
@@ -4829,17 +4874,25 @@ describe('static publish', () => {
         `<title>${RECENTLY_DISCOVERED_AUTHORS_REPORTS[1].title} — Goodreads Zeitgeist</title>`,
       );
       expect(recentlyDiscovered1k).toContain('id="recently-discovered-authors-table"');
-      expect(recentlyDiscovered1k).toContain('at least 1,000 ratings');
-      expect(recentlyDiscovered1k.indexOf('>Bob</a>')).toBeLessThan(
-        recentlyDiscovered1k.indexOf('>Carol</a>'),
-      );
-      expect(recentlyDiscovered1k.indexOf('>Carol</a>')).toBeLessThan(
-        recentlyDiscovered1k.indexOf('>Alice</a>'),
-      );
+      expect(recentlyDiscovered1k).toContain('1,000–9,999 ratings');
+      expect(recentlyDiscovered1k).toContain('>Alice</a>');
+      expect(recentlyDiscovered1k).not.toContain('>Bob</a>');
+      expect(recentlyDiscovered1k).not.toContain('>Carol</a>');
       expect(recentlyDiscovered1k).not.toContain('>Dave</a>');
       expect(recentlyDiscovered1k).toContain(
         `href="../${RECENTLY_DISCOVERED_AUTHORS_REPORTS[1].id}.html"`,
       );
+
+      const recentlyDiscovered10k = read(`${RECENTLY_DISCOVERED_AUTHORS_REPORTS[2].id}.html`);
+      expect(recentlyDiscovered10k).toContain(
+        `<title>${RECENTLY_DISCOVERED_AUTHORS_REPORTS[2].title} — Goodreads Zeitgeist</title>`,
+      );
+      expect(recentlyDiscovered10k).toContain('at least 10,000 ratings');
+      expect(recentlyDiscovered10k.indexOf('>Bob</a>')).toBeLessThan(
+        recentlyDiscovered10k.indexOf('>Carol</a>'),
+      );
+      expect(recentlyDiscovered10k).not.toContain('>Alice</a>');
+      expect(recentlyDiscovered10k).not.toContain('>Dave</a>');
       expect(read('about.html')).toContain(`<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/about.html">`);
       expect(read('creator.html')).toContain(`<link rel="canonical" href="${DEFAULT_SITE_BASE_URL}/creator.html">`);
       if (creatorReportsAvailable()) {

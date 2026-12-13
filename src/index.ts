@@ -1464,6 +1464,36 @@ Examples:
     }
   });
 program
+  .command('vote-year-lists')
+  .description('Vote the annual Goodreads "Best Books of <year>" lists in Top Rated by Year report order (English works by ratings count, one edition per work). Dry-run by default; ISBN-bearing books only for now.')
+  .option('--year <year>', 'Single year, e.g. 2026')
+  .option('--years <spec>', 'Year range or list, e.g. 2010-2020 or 1942,1947,1949')
+  .option('--all', 'Every year in bulkBestBooksOfYear.json, newest first')
+  .option('--dryRun', 'Dry run (default behavior; no mutations)')
+  .option('--apply', 'Apply vote mutations (dangerous; default is dry-run). Requires logged-in Playwright profile.')
+  .addHelpText('after', `
+Examples:
+  $ npm run vote-year-lists -- --year 2026 --dryRun
+  $ npm run vote-year-lists -- --years 2010-2020 --dryRun
+  $ npm run vote-year-lists -- --years 1942,1947,1949 --apply
+  $ ./voteYearLists.sh --all --dryRun
+`)
+  .action(async (options) => {
+    try {
+      await runVoteLists({
+        annualLists: true,
+        year: options.year,
+        years: options.years,
+        all: !!options.all,
+        dryRun: options.apply ? false : options.dryRun !== false,
+        apply: !!options.apply,
+      });
+    } catch (error) {
+      console.error(chalk.red(`Error: ${error}`));
+      process.exit(1);
+    }
+  });
+program
   .command('list-tag-stats')
   .description('Rank list_tags by how many lists carry each tag — the most-used tags on the lists this DB knows about. Read-only local query; no network.')
   .addHelpText('after', `
@@ -1951,7 +1981,7 @@ program
   .description('Render static HTML reports from the local database (default output: ./publish)')
   .option('--out <dir>', 'Output directory', 'publish')
   .option('--limit <number>', 'Rows per report (default 1000; list reports default 2000)')
-  .option('--only <sections>', 'Comma-separated sections to generate (meta,creator,authors,core-books,publishers,genres,lists,list-books,tags,coverage,added)')
+  .option('--only <sections>', 'Comma-separated sections to generate (meta,creator,authors,core-books,publishers,genres,lists,list-books,tags,coverage,added,sitemap)')
   .option('--skip <sections>', 'Comma-separated sections to skip')
   .option(
     '--site-base-url <url>',

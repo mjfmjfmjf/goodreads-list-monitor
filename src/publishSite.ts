@@ -10,6 +10,7 @@ import { getYear, stripTitleSuffix } from './utils.ts';
 import { extractFirstWord } from './titleFirstWordHistogram.ts';
 import { buildRatingBuckets, loadCoverageCounts, type CoverageCounts, type RatingBucket } from './summaryHistogram.ts';
 import { loadBooksAddedBuckets, type BooksAddedSummary } from './booksAddedHistogram.ts';
+import { loadBookPagesAddedBuckets, type BookPagesAddedSummary } from './bookPagesAddedHistogram.ts';
 import { loadAuthorArrivalBuckets, type AuthorArrivalSummary } from './authorArrivalHistogram.ts';
 import { computeAuthorIdYearBoundaries } from './authorIdYearBoundaries.ts';
 import { loadAuthorTopBookHistogram, type AuthorTopBookHistogramData } from './authorTopBookHistogram.ts';
@@ -111,6 +112,7 @@ export const PUBLISH_SECTIONS = [
   'tags',
   'coverage',
   'added',
+  'sitemap',
 ] as const;
 
 export type PublishSection = (typeof PUBLISH_SECTIONS)[number];
@@ -595,6 +597,38 @@ export const RECENTLY_DISCOVERED_NAV_LABEL = 'Recently discovered';
 export const RECENTLY_DISCOVERED_LIMIT = 1000;
 export const RECENTLY_DISCOVERED_MIN_RATINGS = 100;
 
+export interface RecentlyDiscoveredReport {
+  id: string;
+  title: string;
+  navLabel: string;
+  minRatings: number;
+  maxRatings: number | null;
+}
+
+export const RECENTLY_DISCOVERED_REPORTS: readonly RecentlyDiscoveredReport[] = [
+  {
+    id: 'recently-discovered-100',
+    title: 'Most Recently Discovered (100–999 Ratings)',
+    navLabel: '100',
+    minRatings: 100,
+    maxRatings: 999,
+  },
+  {
+    id: 'recently-discovered-1k',
+    title: 'Most Recently Discovered (1,000–9,999 Ratings)',
+    navLabel: '1k',
+    minRatings: 1000,
+    maxRatings: 9999,
+  },
+  {
+    id: 'recently-discovered-10k',
+    title: 'Most Recently Discovered (10,000+ Ratings)',
+    navLabel: '10k',
+    minRatings: 10000,
+    maxRatings: null,
+  },
+];
+
 export const RECENTLY_DISCOVERED_AUTHORS_LIMIT = 1000;
 export const RECENTLY_DISCOVERED_AUTHORS_MIN_RATINGS = 100;
 
@@ -606,9 +640,9 @@ export interface RecentlyDiscoveredAuthorsReport {
   maxRatings: number | null;
 }
 
-// The report is split by author size: the long tail (100–999 ratings) and the
-// popular authors (1,000+). One spec drives the nav links, page writes, and the
-// loader/renderer bounds so the two tiers cannot drift apart.
+// The report is split by author size: long tail (100–999), mid (1,000–9,999),
+// and popular (10,000+). One spec drives the nav links, page writes, and the
+// loader/renderer bounds so the tiers cannot drift apart.
 export const RECENTLY_DISCOVERED_AUTHORS_REPORTS: readonly RecentlyDiscoveredAuthorsReport[] = [
   {
     id: 'author/recently-discovered-authors-100',
@@ -619,9 +653,16 @@ export const RECENTLY_DISCOVERED_AUTHORS_REPORTS: readonly RecentlyDiscoveredAut
   },
   {
     id: 'author/recently-discovered-authors-1k',
-    title: 'Most Recently Discovered Authors (1,000+ Ratings)',
+    title: 'Most Recently Discovered Authors (1,000–9,999 Ratings)',
     navLabel: '1k',
     minRatings: 1000,
+    maxRatings: 9999,
+  },
+  {
+    id: 'author/recently-discovered-authors-10k',
+    title: 'Most Recently Discovered Authors (10,000+ Ratings)',
+    navLabel: '10k',
+    minRatings: 10000,
     maxRatings: null,
   },
 ];
@@ -946,6 +987,14 @@ export const LIST_MOST_CHANGES_REPORT = {
   navLabel: 'Most Changes',
 } as const;
 
+export const LIST_DUPLICATE_WORKS_REPORT = {
+  id: 'lists/duplicate-works',
+  title: 'Lists — Duplicate Works',
+  navLabel: 'Duplicate Works',
+} as const;
+
+export const LIST_DUPLICATE_WORKS_LIMIT = 1000;
+
 export interface ListUpdatedRow {
   listId: string;
   title: string;
@@ -957,6 +1006,15 @@ export interface ListUpdatedRow {
   creatorName: string | null;
   numChanged: number;
   lastChanged: string;
+}
+
+export interface ListDuplicateWorksRow {
+  listId: string;
+  title: string | null;
+  duplicates: number; // sum(count-1) over duplicated works
+  duplicatedWorks: number;
+  maxCopies: number;
+  activeBooks: number;
 }
 
 // data-sort values are the ListUpdatedRow field names; the row data-* mapping
@@ -1386,8 +1444,8 @@ function bookScopeNavGroups(scope: BookScope, items: NavItem[]): NavGroup[] {
       ),
     },
     {
-      label: 'discovered:',
-      items: [compactItem(RECENTLY_DISCOVERED_REPORT_ID, 'recent 1000')],
+      label: 'recently discovered:',
+      items: RECENTLY_DISCOVERED_REPORTS.map((report) => compactItem(report.id, report.navLabel)),
     },
   ];
 }
@@ -1414,12 +1472,12 @@ export function buildNav(): NavSection[] {
         href: `${scope.id}/${report.id}.html`,
         title: `${scope.label} — ${report.title}`,
       })),
-      {
-        id: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}`,
-        label: RECENTLY_DISCOVERED_NAV_LABEL,
-        href: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}.html`,
-        title: `${scope.label} — ${RECENTLY_DISCOVERED_REPORT_TITLE}`,
-      },
+      ...RECENTLY_DISCOVERED_REPORTS.map((report) => ({
+        id: `${scope.id}/${report.id}`,
+        label: report.navLabel,
+        href: `${scope.id}/${report.id}.html`,
+        title: `${scope.label} — ${report.title}`,
+      })),
     ];
     return { label: scope.label, items, groups: bookScopeNavGroups(scope, items) };
   });
@@ -1531,6 +1589,7 @@ export function buildNav(): NavSection[] {
         { id: 'overall/ratings-histogram', label: 'Ratings histogram', href: 'ratings-histogram.html' },
         { id: 'overall/publication-years', label: 'Publication years', href: 'publication-years.html' },
         { id: 'overall/books-added', label: 'Books added', href: 'books-added.html' },
+        { id: 'overall/book-details-added', label: 'Book details added', href: 'book-details-added.html' },
         { id: 'overall/authors-added', label: 'Authors added', href: 'authors-added.html' },
         { id: 'overall/author-id-boundaries', label: 'Author ID boundaries', href: 'author-id-boundaries.html' },
       ],
@@ -1647,6 +1706,7 @@ export function buildNav(): NavSection[] {
             listNavItem(STATIC_LISTS_REPORT.id, 'static'),
             listNavItem(LIST_TAG_REPORT.id, 'list tags'),
             listNavItem(LIST_SITEMAP_GAP_REPORT.id, 'missing'),
+            { id: LIST_DUPLICATE_WORKS_REPORT.id, label: LIST_DUPLICATE_WORKS_REPORT.navLabel, href: `${LIST_DUPLICATE_WORKS_REPORT.id}.html` },
           ],
         },
         {
@@ -1759,6 +1819,31 @@ function sitemapEntry(entry: string | SitemapEntry): string {
 
 export function renderSitemap(entries: readonly (string | SitemapEntry)[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${entries.map(sitemapEntry).join('\n')}\n</urlset>\n`;
+}
+
+export function collectSitemapEntriesFromDir(outDir: string, siteBaseUrl: string): SitemapEntry[] {
+  const entries: SitemapEntry[] = [];
+  const walk = (dir: string): void => {
+    for (const name of fs.readdirSync(dir)) {
+      const file = path.join(dir, name);
+      const stat = fs.statSync(file);
+      if (stat.isDirectory()) {
+        walk(file);
+        continue;
+      }
+      if (!name.endsWith('.html')) continue;
+      const url = canonicalUrlForFile(file, outDir, siteBaseUrl);
+      const html = fs.readFileSync(file, 'utf8');
+      const dataset = html.match(/"dateModified":\s*"([^"]+)"/);
+      const stamp = html.match(/<p class="generated">Last generated: ([^<]+)<\/p>/);
+      const parsedStamp = stamp ? new Date(stamp[1]) : null;
+      const raw = dataset?.[1] || (parsedStamp && !Number.isNaN(parsedStamp.getTime()) ? parsedStamp.toISOString() : stat.mtime.toISOString());
+      entries.push({ url, lastmod: secondPrecision(raw) });
+    }
+  };
+  if (fs.existsSync(outDir)) walk(outDir);
+  entries.sort((a, b) => a.url.localeCompare(b.url));
+  return entries;
 }
 
 // Every page carries a `Last generated` stamp and report pages also carry a
@@ -2019,6 +2104,9 @@ export function datasetVariablesFor(activeId: string | null): DatasetVariable[] 
   }
 
   if (id.startsWith('lists/')) {
+    if (id === LIST_DUPLICATE_WORKS_REPORT.id) {
+      return [{ name: 'Duplicate work entries (lower bound)', unitText: 'count' }, { name: 'Duplicated works', unitText: 'count' }];
+    }
     if (id === LIST_SITEMAP_GAP_REPORT.id) {
       return [{ name: 'List last seen sitemap date' }, { name: 'Sitemap gap verification count', unitText: 'count' }];
     }
@@ -2055,6 +2143,7 @@ export function datasetVariablesFor(activeId: string | null): DatasetVariable[] 
   if (id === 'overall/ratings-histogram') return [{ name: 'Goodreads total ratings bucket', unitText: 'count' }];
   if (id === 'overall/publication-years') return [{ name: 'Publication year', unitText: 'year' }, { name: 'Book count', unitText: 'count' }];
   if (id === 'overall/books-added') return [{ name: 'Books first seen', unitText: 'count' }];
+  if (id === 'overall/book-details-added') return [{ name: 'Book details first scraped', unitText: 'count' }];
   if (id === 'overall/authors-added') return [{ name: 'Authors first seen', unitText: 'count' }];
   if (id === 'overall/author-id-boundaries') return [
     { name: 'Author ID', unitText: 'count' },
@@ -3180,7 +3269,7 @@ export interface RecentlyDiscoveredRow {
 }
 
 export interface RecentlyDiscoveredCollector {
-  rows: RecentlyDiscoveredRow[];
+  rowsByReportId: Record<string, RecentlyDiscoveredRow[]>;
 }
 
 // Worst-first ordering for the bounded top-N heap: fewer pages is worse, then
@@ -3205,6 +3294,7 @@ export function collectRecentlyDiscoveredEnglishWorks(
   works: BookPageRow[],
   limit: number = RECENTLY_DISCOVERED_LIMIT,
   minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+  maxRatings: number | null = null,
 ): RecentlyDiscoveredRow[] {
   const heap: RecentlyDiscoveredRow[] = [];
   for (const row of works) {
@@ -3212,6 +3302,7 @@ export function collectRecentlyDiscoveredEnglishWorks(
     if (!firstSeen) continue;
     const ratings = toInt(row.ratings) ?? 0;
     if (ratings < minRatings) continue;
+    if (maxRatings !== null && ratings > maxRatings) continue;
     pushTop(
       heap,
       {
@@ -3285,7 +3376,12 @@ export function scanEnglishWorks(
     }
   }
   if (recentlyDiscovered) {
-    recentlyDiscovered.rows = collectRecentlyDiscoveredEnglishWorks(works, RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS);
+    recentlyDiscovered.rowsByReportId = Object.fromEntries(
+      RECENTLY_DISCOVERED_REPORTS.map((report) => [
+        report.id,
+        collectRecentlyDiscoveredEnglishWorks(works, RECENTLY_DISCOVERED_LIMIT, report.minRatings, report.maxRatings),
+      ]),
+    ) as Record<string, RecentlyDiscoveredRow[]>;
   }
   if (longestWorks) {
     const collected = collectLongestWorks(works);
@@ -4052,6 +4148,71 @@ export function loadListMostChangesRows(limit = LIST_UPDATED_REPORT_LIMIT): List
   return rows.map(mapListUpdatedRow);
 }
 
+export function loadListDuplicateWorksRows(limit = LIST_DUPLICATE_WORKS_LIMIT): ListDuplicateWorksRow[] {
+  const db = getDb();
+  const stmt = db.prepare(`
+    SELECT lb.list_id, b.work_id
+    FROM list_books lb
+    JOIN books b ON b.id = lb.book_id
+    WHERE lb.gone_at IS NULL AND b.work_id IS NOT NULL AND b.work_id != ''
+    ORDER BY lb.list_id
+  `);
+
+  const top: ListDuplicateWorksRow[] = [];
+  let currentList: string | null = null;
+  let workCounts: Map<string, number> = new Map();
+  let knownWorkIdBooks = 0;
+
+  const flush = () => {
+    if (!currentList) return;
+    let duplicates = 0;
+    let duplicatedWorks = 0;
+    let maxCopies = 0;
+    for (const c of workCounts.values()) {
+      if (c > 1) { duplicates += c - 1; duplicatedWorks++; if (c > maxCopies) maxCopies = c; }
+    }
+    if (duplicates > 0) {
+      top.push({ listId: currentList, title: null, duplicates, duplicatedWorks, maxCopies, activeBooks: knownWorkIdBooks });
+    }
+  };
+
+  for (const row of stmt.iterate() as Iterable<{ list_id: string; work_id: string }>) {
+    if (row.list_id !== currentList) {
+      flush();
+      currentList = row.list_id;
+      workCounts = new Map();
+      knownWorkIdBooks = 0;
+    }
+    knownWorkIdBooks++;
+    workCounts.set(row.work_id, (workCounts.get(row.work_id) || 0) + 1);
+  }
+  flush();
+
+  top.sort((a, b) => b.duplicates - a.duplicates || b.duplicatedWorks - a.duplicatedWorks || a.listId.localeCompare(b.listId));
+  const limited = top.slice(0, limit);
+
+  if (limited.length > 0) {
+    const ids = limited.map(r => r.listId);
+    const placeholders = ids.map(() => '?').join(',');
+    const titleRows = db.prepare(`SELECT list_id, list_name as title FROM list_scrapes WHERE list_id IN (${placeholders})`).all(...ids) as Array<{list_id:string; title:string | null}>;
+    const titleMap = new Map(titleRows.map(t => [t.list_id, t.title]));
+    const titleRows2 = db.prepare(`SELECT list_id, title FROM lists WHERE list_id IN (${placeholders})`).all(...ids) as Array<{list_id:string; title:string | null}>;
+    for (const t of titleRows2) if (!titleMap.get(t.list_id) && t.title) titleMap.set(t.list_id, t.title);
+    const totals = db.prepare(`
+      SELECT list_id, COUNT(*) AS n
+      FROM list_books
+      WHERE gone_at IS NULL AND list_id IN (${placeholders})
+      GROUP BY list_id
+    `).all(...ids) as Array<{list_id:string; n:number}>;
+    const totalMap = new Map(totals.map(t => [t.list_id, t.n]));
+    for (const r of limited) {
+      r.title = titleMap.get(r.listId) || null;
+      r.activeBooks = totalMap.get(r.listId) ?? r.activeBooks;
+    }
+  }
+  return limited;
+}
+
 interface ListSitemapGapDbRow {
   list_id: string;
   title: string | null;
@@ -4402,16 +4563,20 @@ export function renderListTable(rows: ListRow[], sortBy: ListSortField): string 
 export function loadRecentlyDiscoveredBooks(
   limit: number = RECENTLY_DISCOVERED_LIMIT,
   minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+  maxRatings: number | null = null,
 ): RecentlyDiscoveredRow[] {
   const db = getDb();
+  const maxClause = maxRatings === null ? '' : 'AND ratings <= ?';
+  const params: number[] = maxRatings === null ? [minRatings, limit] : [minRatings, maxRatings, limit];
   const rows = db.prepare(`
     SELECT id, work_id, title, author, author_id, first_seen, ratings, avg_rating
       FROM books
      WHERE first_seen IS NOT NULL AND first_seen != ''
        AND ratings >= ?
+       ${maxClause}
      ORDER BY first_seen DESC, CAST(id AS INTEGER) DESC
      LIMIT ?
-  `).all(minRatings, limit) as any[];
+  `).all(...params) as any[];
   return rows.map((row) => ({
     id: String(row.id),
     workId: row.work_id ?? '',
@@ -4427,16 +4592,20 @@ export function loadRecentlyDiscoveredBooks(
 export function loadRecentlyDiscoveredWorkReps(
   limit: number = RECENTLY_DISCOVERED_LIMIT,
   minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+  maxRatings: number | null = null,
 ): RecentlyDiscoveredRow[] {
   const db = getDb();
+  const maxClause = maxRatings === null ? '' : 'AND ratings <= ?';
+  const params: number[] = maxRatings === null ? [minRatings, limit] : [minRatings, maxRatings, limit];
   const rows = db.prepare(`
     SELECT id, work_id, title, author, author_id, first_seen, ratings, avg_rating
       FROM books
      WHERE is_work_rep = 1 AND first_seen IS NOT NULL AND first_seen != ''
        AND ratings >= ?
+       ${maxClause}
      ORDER BY first_seen DESC, CAST(id AS INTEGER) DESC
      LIMIT ?
-  `).all(minRatings, limit) as any[];
+  `).all(...params) as any[];
   return rows.map((row) => ({
     id: String(row.id),
     workId: row.work_id ?? '',
@@ -4452,8 +4621,11 @@ export function loadRecentlyDiscoveredWorkReps(
 export function loadRecentlyDiscoveredWorkIds(
   limit: number = RECENTLY_DISCOVERED_LIMIT,
   minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+  maxRatings: number | null = null,
 ): RecentlyDiscoveredRow[] {
   const db = getDb();
+  const maxClause = maxRatings === null ? '' : 'AND ratings <= ?';
+  const params: number[] = maxRatings === null ? [minRatings, limit] : [minRatings, maxRatings, limit];
   const rows = db.prepare(`
     WITH reps AS (
       SELECT id, work_id, title, author, author_id, ratings, avg_rating,
@@ -4464,6 +4636,7 @@ export function loadRecentlyDiscoveredWorkIds(
         FROM books
        WHERE work_id IS NOT NULL AND work_id != ''
          AND ratings >= ?
+         ${maxClause}
     )
     SELECT reps.id, reps.work_id, reps.title, reps.author, reps.author_id, reps.ratings, reps.avg_rating,
            MIN(b.first_seen) AS discovered, COUNT(*) AS book_rows
@@ -4474,7 +4647,7 @@ export function loadRecentlyDiscoveredWorkIds(
      GROUP BY b.work_id
      ORDER BY discovered DESC, CAST(reps.id AS INTEGER) DESC
      LIMIT ?
-  `).all(minRatings, limit) as any[];
+  `).all(...params) as any[];
   return rows.map((row) => ({
     id: String(row.id),
     workId: row.work_id ?? '',
@@ -4597,6 +4770,25 @@ function mapListBookReportRow(raw: Record<string, unknown>): ListBookReportRow {
   };
 }
 
+let lbBookAggKeep = false;
+let lbBookAggBuilt = false;
+export function setLbBookAggKeep(v: boolean): void { lbBookAggKeep = v; lbBookAggBuilt = false; }
+function ensureLbBookAgg(db: ReturnType<typeof getDb>): void {
+  if (lbBookAggKeep && lbBookAggBuilt) return;
+  db.exec(`DROP TABLE IF EXISTS temp.lb_book_agg`);
+  db.exec(`
+    CREATE TEMP TABLE lb_book_agg AS
+    SELECT lb.book_id,
+           COUNT(*) AS listCount,
+           SUM(CASE WHEN lb.votes IS NOT NULL THEN lb.votes ELSE 0 END) AS totalVotes,
+           SUM(CASE WHEN lb.votes IS NOT NULL THEN 1 ELSE 0 END) AS votedListCount
+    FROM list_books lb
+    WHERE lb.gone_at IS NULL
+    GROUP BY lb.book_id
+  `);
+  lbBookAggBuilt = true;
+}
+
 // String ids are numeric on Goodreads; numeric order first keeps '10' before
 // '2' while the text fallback keeps any non-numeric id deterministic.
 export function loadBookListReportRows(
@@ -4610,66 +4802,65 @@ export function loadBookListReportRows(
   let params: Record<string, number> = { limit };
   switch (base) {
     case 'most-lists':
+      ensureLbBookAgg(db);
       sql = `
-        SELECT lb.book_id AS bookId,
-               COALESCE(bk.title, lb.book_id) AS title,
+        SELECT a.book_id AS bookId,
+               COALESCE(bk.title, a.book_id) AS title,
                COALESCE(bk.author, '') AS author,
                COALESCE(bk.author_id, '') AS authorId,
-               COUNT(*) AS listCount,
+               a.listCount AS listCount,
                NULL AS totalVotes, NULL AS score, NULL AS votes, NULL AS voteShare,
                bk.ratings AS ratings,
                NULL AS listId, NULL AS listName, NULL AS numVoters,
                NULL AS reportedRank, NULL AS position, NULL AS lastSeen
-          FROM list_books lb
-          LEFT JOIN books bk ON bk.id = lb.book_id
-         WHERE lb.gone_at IS NULL
+          FROM lb_book_agg a
+          LEFT JOIN books bk ON bk.id = a.book_id
+         WHERE 1=1
            ${bucketFilter}
-         GROUP BY lb.book_id
-         ORDER BY listCount DESC, CAST(lb.book_id AS INTEGER), lb.book_id
+         ORDER BY a.listCount DESC, CAST(a.book_id AS INTEGER), a.book_id
          LIMIT @limit`;
       break;
     case 'most-list-votes':
+      ensureLbBookAgg(db);
       sql = `
-        SELECT lb.book_id AS bookId,
-               COALESCE(bk.title, lb.book_id) AS title,
+        SELECT a.book_id AS bookId,
+               COALESCE(bk.title, a.book_id) AS title,
                COALESCE(bk.author, '') AS author,
                COALESCE(bk.author_id, '') AS authorId,
-               COUNT(*) AS listCount,
-               SUM(lb.votes) AS totalVotes,
+               a.listCount AS listCount,
+               a.totalVotes AS totalVotes,
                NULL AS score, NULL AS votes, NULL AS voteShare,
                bk.ratings AS ratings,
                NULL AS listId, NULL AS listName, NULL AS numVoters,
                NULL AS reportedRank, NULL AS position, NULL AS lastSeen
-          FROM list_books lb
-          LEFT JOIN books bk ON bk.id = lb.book_id
-         WHERE lb.gone_at IS NULL AND lb.votes IS NOT NULL
+          FROM lb_book_agg a
+          LEFT JOIN books bk ON bk.id = a.book_id
+         WHERE a.votedListCount > 0
            ${bucketFilter}
-         GROUP BY lb.book_id
-         ORDER BY totalVotes DESC, CAST(lb.book_id AS INTEGER), lb.book_id
+         ORDER BY a.totalVotes DESC, CAST(a.book_id AS INTEGER), a.book_id
          LIMIT @limit`;
       break;
     case 'highest-list-rating-ratio':
+      ensureLbBookAgg(db);
       // Lists per 100 cached Goodreads ratings. Zero/missing ratings cannot
       // produce a ratio, so they are excluded before bucketing.
       sql = `
-        SELECT lb.book_id AS bookId,
-               COALESCE(bk.title, lb.book_id) AS title,
+        SELECT a.book_id AS bookId,
+               COALESCE(bk.title, a.book_id) AS title,
                COALESCE(bk.author, '') AS author,
                COALESCE(bk.author_id, '') AS authorId,
-               COUNT(*) AS listCount,
+               a.listCount AS listCount,
                NULL AS totalVotes, NULL AS score, NULL AS votes, NULL AS voteShare,
                bk.ratings AS ratings,
                NULL AS listId, NULL AS listName, NULL AS numVoters,
                NULL AS reportedRank, NULL AS position, NULL AS lastSeen
-          FROM list_books lb
-          LEFT JOIN books bk ON bk.id = lb.book_id
-         WHERE lb.gone_at IS NULL
-           AND bk.ratings > 0
+          FROM lb_book_agg a
+          LEFT JOIN books bk ON bk.id = a.book_id
+         WHERE bk.ratings > 0
            ${bucketFilter}
-         GROUP BY lb.book_id
-        ORDER BY (100.0 * COUNT(*) / bk.ratings) DESC, COUNT(*) DESC,
-                 CAST(lb.book_id AS INTEGER), lb.book_id
-        LIMIT @limit`;
+         ORDER BY (100.0 * a.listCount / bk.ratings) DESC, a.listCount DESC,
+                  CAST(a.book_id AS INTEGER), a.book_id
+         LIMIT @limit`;
       break;
     case 'highest-list-score':
       // Goodreads' displayed rank is not a row position, so the best row for a
@@ -5183,6 +5374,79 @@ export function buildListUpdatedSortScript(
 
 export const LIST_UPDATED_SORT_SCRIPT = buildListUpdatedSortScript('list-updated-table', 'lastChanged');
 export const LIST_MOST_CHANGES_SORT_SCRIPT = buildListUpdatedSortScript('list-most-changes-table', 'numChanged');
+
+const LIST_DUPLICATE_WORKS_SORT_ATTRIBUTES = {
+  duplicates: 'duplicates',
+  duplicatedWorks: 'duplicated-works',
+  maxCopies: 'max-copies',
+  activeBooks: 'active-books',
+  listId: 'list-id',
+} as const;
+
+export function renderListDuplicateWorksTable(rows: ListDuplicateWorksRow[]): string {
+  if (rows.length === 0) return '<p>No duplicate-work lists found.</p>';
+  const sortableHead = (field: keyof typeof LIST_DUPLICATE_WORKS_SORT_ATTRIBUTES, label: string, cls: string): string =>
+    `<th class="${cls}"><button type="button" class="sort-btn" data-sort="${field}">${label} <span class="sort-arrow" aria-hidden="true"></span></button></th>`;
+  const body = rows.map((row, index) => {
+    const listId = escapeHtml(row.listId);
+    const title = escapeHtml(row.title || row.listId);
+    const listHref = `https://www.goodreads.com/list/show/${encodeURIComponent(row.listId)}`;
+    return `<tr data-list-id="${listId}" data-duplicates="${row.duplicates}" data-duplicated-works="${row.duplicatedWorks}" data-max-copies="${row.maxCopies}" data-active-books="${row.activeBooks}"><td class="num">${index + 1}</td><td><a href="${listHref}" target="_blank" rel="noopener noreferrer">${title}</a><div class="muted">${listId}</div></td><td class="num">${formatCount(row.duplicates)}</td><td class="num">${formatCount(row.duplicatedWorks)}</td><td class="num">${formatCount(row.maxCopies)}</td><td class="num">${formatCount(row.activeBooks)}</td></tr>`;
+  }).join('\n');
+  return [
+    '<table id="list-duplicate-works-table" data-default-sort="duplicates">',
+    `<thead><tr><th class="num">#</th><th>List</th>${sortableHead('duplicates', 'Duplicates', 'num')}${sortableHead('duplicatedWorks', 'Duplicated works', 'num')}${sortableHead('maxCopies', 'Max copies', 'num')}${sortableHead('activeBooks', 'Active books', 'num')}</tr></thead>`,
+    '<tbody>',
+    body,
+    '</tbody>',
+    '</table>',
+  ].join('\n');
+}
+
+export const LIST_DUPLICATE_WORKS_SORT_SCRIPT = `
+(function () {
+  var table = document.querySelector('#list-duplicate-works-table');
+  if (!table) return;
+  var tbody = table.querySelector('tbody');
+  if (!tbody) return;
+  var rows = Array.prototype.slice.call(tbody.rows);
+  var key = table.getAttribute('data-default-sort') || 'duplicates';
+  var dir = 'desc';
+  var dataAttrs = ${JSON.stringify(LIST_DUPLICATE_WORKS_SORT_ATTRIBUTES)};
+  function value(row, field) {
+    var raw = row.getAttribute('data-' + dataAttrs[field]);
+    if (raw === null || raw === '') return null;
+    return field === 'listId' ? raw : Number(raw);
+  }
+  function listId(row) { return row.getAttribute('data-list-id') || ''; }
+  function refresh() {
+    Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+      var field = button.getAttribute('data-sort');
+      var arrow = button.querySelector('.sort-arrow');
+      if (arrow) arrow.textContent = field === key ? (dir === 'asc' ? '\\u2191' : '\\u2193') : '';
+    });
+  }
+  function apply(field, direction) {
+    key = field; dir = direction;
+    rows.sort(function (a, b) {
+      var av = value(a, field); var bv = value(b, field);
+      if (av === null && bv === null) return listId(a) < listId(b) ? -1 : listId(a) > listId(b) ? 1 : 0;
+      if (av === null) return 1; if (bv === null) return -1;
+      if (av !== bv) return (av < bv ? -1 : 1) * (direction === 'asc' ? 1 : -1);
+      return listId(a) < listId(b) ? -1 : listId(a) > listId(b) ? 1 : 0;
+    });
+    rows.forEach(function (row) { tbody.appendChild(row); });
+    refresh();
+  }
+  Array.prototype.forEach.call(table.querySelectorAll('[data-sort]'), function (button) {
+    button.addEventListener('click', function () {
+      var field = button.getAttribute('data-sort');
+      apply(field, field === key && dir === 'desc' ? 'asc' : 'desc');
+    });
+  });
+  refresh();
+})();
+`.trim();
 
 // Same columns as the updated-lists table from Changes onward; the first two
 // columns carry sitemap/verification dates instead of the change ledger date.
@@ -6662,11 +6926,16 @@ export function renderRecentlyDiscoveredPage(
   rows: RecentlyDiscoveredRow[],
   limit: number = RECENTLY_DISCOVERED_LIMIT,
   minRatings: number = RECENTLY_DISCOVERED_MIN_RATINGS,
+  maxRatings: number | null = null,
 ): string {
   const isWorkIdScope = scope.id === 'work-id';
+  const ratingRange =
+    maxRatings === null
+      ? `at least ${formatCount(minRatings)} ratings`
+      : `${formatCount(minRatings)}–${formatCount(maxRatings)} ratings`;
   const intro = isWorkIdScope
-    ? `Top ${formatCount(Math.min(limit, rows.length))} work IDs by first discovery time, limited to works with at least ${formatCount(minRatings)} ratings. "Work discovered" is <code>MIN(books.first_seen)</code> across all book rows sharing the work ID; title/author/ratings come from the representative (or highest-rated) book row with at least ${formatCount(minRatings)} ratings. Click a column heading to sort.`
-    : `Top ${formatCount(Math.min(limit, rows.length))} ${scopeUnitLabel(scope.id)} with at least ${formatCount(minRatings)} ratings by <code>books.first_seen</code> (most recently discovered first). Click a column heading to sort.`;
+    ? `Top ${formatCount(Math.min(limit, rows.length))} work IDs by first discovery time, limited to works with ${ratingRange}. "Work discovered" is <code>MIN(books.first_seen)</code> across all book rows sharing the work ID; title/author/ratings come from the representative (or highest-rated) book row with ${ratingRange}. Click a column heading to sort.`
+    : `Top ${formatCount(Math.min(limit, rows.length))} ${scopeUnitLabel(scope.id)} with ${ratingRange} by <code>books.first_seen</code> (most recently discovered first). Click a column heading to sort.`;
   return [`<p>${intro}</p>`, renderRecentlyDiscoveredTable(rows, scope.id)].join('\n');
 }
 
@@ -7579,6 +7848,48 @@ export function renderBooksAddedPage(summary: BooksAddedSummary): string {
   ].join('\n');
 }
 
+export function renderBookDetailsAddedPage(summary: BookPagesAddedSummary): string {
+  const pctOf = (n: number): string =>
+    summary.totalBookPages > 0 ? `${((n / summary.totalBookPages) * 100).toFixed(1)}%` : '0.0%';
+
+  const firstNonZero = summary.buckets.findIndex((bucket) => bucket.total > 0 || bucket.added > 0);
+  const buckets = firstNonZero === -1 ? [] : summary.buckets.slice(firstNonZero);
+
+  const rows = buckets.map((bucket) => {
+    const avg = bucket.added > 0 ? formatCount(bucket.avgRatings) : '—';
+    const median = bucket.added > 0 && bucket.medianRatings != null ? formatCount(bucket.medianRatings) : '—';
+    const max = bucket.added > 0 && bucket.maxRatings > 0 ? formatCount(bucket.maxRatings) : '—';
+    return [
+      '<tr>',
+      `<td>${escapeHtml(bucket.start)}</td>`,
+      `<td class="num">${formatCount(bucket.added)}</td>`,
+      `<td class="num">${formatCount(bucket.total)}</td>`,
+      `<td class="num">${escapeHtml(pctOf(bucket.total))}</td>`,
+      `<td class="num">${avg}</td>`,
+      `<td class="num">${median}</td>`,
+      `<td class="num">${max}</td>`,
+      '</tr>',
+    ].join('');
+  });
+
+  return [
+    `<p>Book detail pages first scraped per UTC day over the last ${formatCount(summary.buckets.length)} days (oldest first), driven by <code>book_page.first_seen</code>.</p>`,
+    '<table id="book-details-added">',
+    '<thead><tr><th>Period</th><th class="num">Added</th><th class="num">Total</th><th class="num">Of DB</th><th class="num">Avg rating</th><th class="num">Median rating</th><th class="num">Max rating</th></tr></thead>',
+    '<tbody>',
+    rows.join('\n'),
+    '</tbody>',
+    '</table>',
+    '<ul class="notes">',
+    `<li>Total book detail rows in DB: ${formatCount(summary.totalBookPages)}</li>`,
+    `<li>${formatCount(summary.addedInWindow)} added in the window · ${formatCount(summary.beforeWindow)} predate the window (cumulative baseline, not in-window counts).</li>`,
+    `<li>First-seen unknown for ${formatCount(summary.missingFirstSeen)} book detail rows (${escapeHtml(pctOf(summary.missingFirstSeen))} of DB) — excluded from the totals above.</li>`,
+    '<li>Avg rating / median rating / max rating are among the books whose detail page was added that day (joined to <code>books.ratings</code>), not cumulative.</li>',
+    '</ul>',
+    '<p class="note">Caveat: <code>first_seen</code> is backfilled from <code>scraped_at</code> for rows that predate this column; after backfill it is preserved on re-scrape.</p>',
+  ].join('\n');
+}
+
 // HTML form of `./authorHist.sh --by day`: every contiguous UTC day between the
 // buffer-authors' earliest and latest first_seen, driven by authors.first_seen.
 // Avg/max are `authors.num_ratings` among that day's additions (not cumulative).
@@ -7634,37 +7945,35 @@ export function renderAuthorIdBoundariesPage(result: {
 }): string {
   const renderRows = (rows: Array<any>) => rows.map((r) => {
     const possible = r.possibleIds == null ? '—' : formatCount(r.possibleIds);
-    const inDb = r.inDb == null ? '—' : formatCount(r.inDb);
-    const readable = r.readableInDb == null ? '—' : formatCount(r.readableInDb);
-    const conf = `${(r.confidence * 100).toFixed(1)}%`;
+    const inDb = r.readableInDb == null ? '—' : formatCount(r.readableInDb);
+    const pct = (r.readableInDb == null || r.possibleIds == null || r.possibleIds <= 0)
+      ? '—'
+      : `${((r.readableInDb / r.possibleIds) * 100).toFixed(1)}%`;
     const author = r.authorName ? `<a href="${escapeHtml(r.authorLink)}">${escapeHtml(r.authorName)}</a>` : '—';
     const book = r.representativeTitle
       ? `<a href="${escapeHtml(r.representativeBookLink)}">${escapeHtml(r.representativeTitle)}</a>`
       : '—';
     return [
       '<tr>',
-      `<td>${escapeHtml(r.period)}</td>`,
+      `<td style="white-space:nowrap">${escapeHtml(r.period)}</td>`,
       `<td class="num">${formatCount(r.authorId)}</td>`,
       `<td class="num">${possible}</td>`,
       `<td class="num">${inDb}</td>`,
-      `<td class="num">${readable}</td>`,
-      `<td class="num">${conf}</td>`,
-      `<td>${escapeHtml(r.proxyMonthYear || '')}</td>`,
+      `<td class="num">${pct}</td>`,
       `<td>${author}</td>`,
       `<td>${book}</td>`,
       '</tr>',
     ].join('');
   }).join('\n');
 
-  const tableHead = '<thead><tr><th>Period</th><th class="num">Author ID boundary</th><th class="num">Possible IDs</th><th class="num">In DB</th><th class="num">Readable</th><th class="num">Window conf.</th><th>Proxy date</th><th>Author</th><th>Representative book</th></tr></thead>';
+  const tableHead = '<thead><tr><th>Period</th><th class="num">Author ID boundary</th><th class="num">Possible IDs</th><th class="num">In DB</th><th class="num">In DB %</th><th>Author</th><th>Representative book</th></tr></thead>';
 
   return [
-    `<p>Guessed Goodreads author-ID boundaries by year and month (proxy). For each period, boundary = 10th-percentile author_id among readable authors whose earliest publication date (>= ${formatCount(result.minYear)}) falls in that period; boundaries are forced monotonic increasing (author IDs only increase over time).</p>`,
+    `<p>Guessed Goodreads author-ID boundaries by year and month (proxy). Year boundaries use the 10th-percentile author_id among readable authors whose earliest publication date (>= ${formatCount(result.minYear)}) falls in that year; month boundaries are interpolated within each year range (month-level publication proxies are too sparse/biased to align reliably). Boundaries are forced monotonic increasing.</p>`,
     '<ul class="notes">',
     `<li>Readable authors with a proxy date: ${formatCount(result.totalReadableWithProxy)} (excluded: <code>author_scrape_failures</code> / unreadable IDs).</li>`,
-    `<li><strong>Possible IDs</strong> = next boundary author_id minus this boundary author_id. <strong>In DB</strong> = author rows in that ID range. <strong>Readable</strong> = in DB minus broken/unreadable.</li>`,
-    `<li><strong>Window conf.</strong> = share of the next ${formatCount(result.window)} readable authors around the boundary whose proxy period matches (noisy proxy signal; low values are expected).</li>`,
-    `<li>Proxy date is the author’s earliest cached book publication date (month blank if unknown). Not a true “author created on Goodreads” timestamp.</li>`,
+    `<li><strong>Possible IDs</strong> = next boundary author_id minus this boundary author_id. <strong>In DB</strong> = readable (non-broken) author rows in that ID range. <strong>In DB %</strong> = In DB / Possible IDs.</li>`,
+    `<li>Proxy is the author’s earliest cached book publication date (month blank if unknown). Not a true “author created on Goodreads” timestamp.</li>`,
     '</ul>',
     '<h2>Year boundaries</h2>',
     '<table id="author-id-boundaries-year">',
@@ -7844,6 +8153,8 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
   const sections = resolvePublishSections(options);
   const fullPublish = sections.size === PUBLISH_SECTIONS.length;
   const outDir = path.resolve(options.out || 'publish');
+  setLbBookAggKeep(true);
+  try {
   if (sections.has('meta')) {
     writeFileIfChanged(path.join(outDir, '.htaccess'), fs.readFileSync(HTACCESS_SOURCE, 'utf8'));
   }
@@ -7873,11 +8184,12 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
     return ms;
   };
   const fmtPhase = (ms: number): string => (ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`);
+  const stamp = (): string => new Date().toLocaleTimeString('en-US', { hour12: false });
   const markPhase = (): void => {
     lastPhase = Date.now();
   };
   const logPhase = (msg: string): void => {
-    console.log(chalk.gray(`   ${msg} [${fmtPhase(phaseMs())}]`));
+    console.log(chalk.gray(`   [${stamp()}] ${msg} [${fmtPhase(phaseMs())}]`));
   };
   // Write each page as soon as it is generated. The `Last generated` stamp is
   // taken at write time, so files that appear earlier carry earlier stamps.
@@ -8059,7 +8371,7 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
     const topRatedYearHeaps = new Map<number, YearBook[]>();
     const topRatedYearCounts = new Map<number, number>();
     const longestWorks: LongestWorksCollector = { works: [], total: 0 };
-    const recentlyDiscoveredEnglish: RecentlyDiscoveredCollector = { rows: [] };
+    const recentlyDiscoveredEnglish: RecentlyDiscoveredCollector = { rowsByReportId: {} };
     scanBooks(
       accumulators,
       limit,
@@ -8127,31 +8439,37 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
           ),
         });
       }
-      const recentlyDiscoveredRows =
-        scope.id === 'book-id'
-          ? loadRecentlyDiscoveredBooks(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
-          : scope.id === 'work-id'
-            ? loadRecentlyDiscoveredWorkIds(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
-            : scope.id === 'works'
-              ? loadRecentlyDiscoveredWorkReps(RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS)
-              : recentlyDiscoveredEnglish.rows;
-      writePage(path.join(outDir, scope.id, `${RECENTLY_DISCOVERED_REPORT_ID}.html`), {
-        title: `${scope.label} — ${RECENTLY_DISCOVERED_REPORT_TITLE}`,
-        nav,
-        activeId: `${scope.id}/${RECENTLY_DISCOVERED_REPORT_ID}`,
-        rootPrefix: '../',
-        content:
-          renderScopeToggle(scope, RECENTLY_DISCOVERED_REPORT_ID) +
-          renderRecentlyDiscoveredPage(scope, recentlyDiscoveredRows, RECENTLY_DISCOVERED_LIMIT, RECENTLY_DISCOVERED_MIN_RATINGS),
-        script: RECENTLY_DISCOVERED_SORT_SCRIPT,
-        description: describeScopeReport(
-          scope,
-          RECENTLY_DISCOVERED_REPORT_TITLE,
-          scope.id === 'work-id'
-            ? `Most recently discovered work IDs with at least ${formatCount(RECENTLY_DISCOVERED_MIN_RATINGS)} ratings by MIN(books.first_seen), top ${formatCount(recentlyDiscoveredRows.length)}.`
-            : `Most recently discovered ${scopeUnitLabel(scope.id)} with at least ${formatCount(RECENTLY_DISCOVERED_MIN_RATINGS)} ratings by books.first_seen, top ${formatCount(recentlyDiscoveredRows.length)}.`,
-        ),
-      });
+      for (const report of RECENTLY_DISCOVERED_REPORTS) {
+        const recentlyDiscoveredRows =
+          scope.id === 'book-id'
+            ? loadRecentlyDiscoveredBooks(RECENTLY_DISCOVERED_LIMIT, report.minRatings, report.maxRatings)
+            : scope.id === 'work-id'
+              ? loadRecentlyDiscoveredWorkIds(RECENTLY_DISCOVERED_LIMIT, report.minRatings, report.maxRatings)
+              : scope.id === 'works'
+                ? loadRecentlyDiscoveredWorkReps(RECENTLY_DISCOVERED_LIMIT, report.minRatings, report.maxRatings)
+                : (recentlyDiscoveredEnglish.rowsByReportId[report.id] ?? []);
+        const ratingRange =
+          report.maxRatings === null
+            ? `at least ${formatCount(report.minRatings)} ratings`
+            : `${formatCount(report.minRatings)}–${formatCount(report.maxRatings)} ratings`;
+        writePage(path.join(outDir, scope.id, `${report.id}.html`), {
+          title: `${scope.label} — ${report.title}`,
+          nav,
+          activeId: `${scope.id}/${report.id}`,
+          rootPrefix: '../',
+          content:
+            renderScopeToggle(scope, report.id) +
+            renderRecentlyDiscoveredPage(scope, recentlyDiscoveredRows, RECENTLY_DISCOVERED_LIMIT, report.minRatings, report.maxRatings),
+          script: RECENTLY_DISCOVERED_SORT_SCRIPT,
+          description: describeScopeReport(
+            scope,
+            report.title,
+            scope.id === 'work-id'
+              ? `Most recently discovered work IDs with ${ratingRange} by MIN(books.first_seen), top ${formatCount(recentlyDiscoveredRows.length)}.`
+              : `Most recently discovered ${scopeUnitLabel(scope.id)} with ${ratingRange} by books.first_seen, top ${formatCount(recentlyDiscoveredRows.length)}.`,
+          ),
+        });
+      }
       logPhase(`${scope.label}: ${formatCount(acc.total)} books`);
     }
 
@@ -8430,13 +8748,40 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
       logPhase(`${report.title}: ${sorted.length} list(s)`);
     }
 
+    markPhase();
+    console.log(chalk.gray('   Scanning lists for duplicate works (lower bound)...'));
+    const duplicateWorkRows = loadListDuplicateWorksRows(LIST_DUPLICATE_WORKS_LIMIT);
+    writePage(path.join(outDir, `${LIST_DUPLICATE_WORKS_REPORT.id}.html`), {
+      title: LIST_DUPLICATE_WORKS_REPORT.title,
+      nav,
+      activeId: LIST_DUPLICATE_WORKS_REPORT.id,
+      rootPrefix: '../',
+      content: [
+        `<p>Lists where the same Goodreads work appears more than once (different book IDs/editions) in active list memberships. Showing top ${formatCount(duplicateWorkRows.length)} by duplicate count. Click a column heading to sort.</p>`,
+        '<ul class="notes">',
+        '<li><strong>Duplicates</strong> = sum of extra copies per duplicated work (2 copies = 1 duplicate, 3 copies = 2). Lower bound: only rows with known <code>work_id</code> in the local DB are counted; Goodreads may find more.</li>',
+        '<li>Goodreads has a “Remove duplicates” action on list pages, but very large lists may return a 504.</li>',
+        '</ul>',
+        renderListDuplicateWorksTable(duplicateWorkRows),
+      ].join('\n'),
+      script: LIST_DUPLICATE_WORKS_SORT_SCRIPT,
+      description: describeWithLeaders(
+        `${LIST_DUPLICATE_WORKS_REPORT.title} from local Goodreads list memberships.`,
+        duplicateWorkRows.slice(0, 3).map((row) => row.title || row.listId),
+        LIST_DUPLICATE_WORKS_REPORT.title,
+      ),
+    });
+    logPhase(`${LIST_DUPLICATE_WORKS_REPORT.title}: ${duplicateWorkRows.length} list(s)`);
+
   }
 
   if (sections.has('list-books')) {
     markPhase();
-    console.log(chalk.gray('   Loading list-book memberships...'));
+    console.log(chalk.gray(`   [${stamp()}] Loading list-book memberships...`));
     const listBookSummary = loadListBookReportSummary();
     for (const report of ALL_BOOK_LIST_REPORTS) {
+      markPhase();
+      console.log(chalk.gray(`   [${stamp()}] Loading ${report.title}...`));
       const rows = loadBookListReportRows(report.kind);
       writePage(path.join(outDir, `${report.id}.html`), {
         title: report.title,
@@ -8695,6 +9040,18 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
     logPhase(`Books Added: ${formatCount(booksAdded.addedInWindow)} in the last ${BOOKS_ADDED_DAYS} days`);
 
     markPhase();
+    console.log(chalk.gray('   Loading book details added by day...'));
+    const bookDetailsAdded = loadBookPagesAddedBuckets({ days: BOOKS_ADDED_DAYS });
+    writePage(path.join(outDir, 'book-details-added.html'), {
+      title: 'Book Details Added',
+      nav,
+      activeId: 'overall/book-details-added',
+      rootPrefix: '',
+      content: renderBookDetailsAddedPage(bookDetailsAdded),
+    });
+    logPhase(`Book Details Added: ${formatCount(bookDetailsAdded.addedInWindow)} in the last ${BOOKS_ADDED_DAYS} days`);
+
+    markPhase();
     console.log(chalk.gray('   Loading authors added by day...'));
     const authorsAdded = loadAuthorArrivalBuckets();
     writePage(path.join(outDir, 'authors-added.html'), {
@@ -8731,19 +9088,23 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
       description:
         'Goodreads Zeitgeist publishes Goodreads statistics, site-wide Goodreads data, and Goodreads trends across books, authors, lists, tags, and ratings.',
     });
+  }
 
+  if (sections.has('sitemap') || sections.has('meta')) {
     const sitemapPath = path.join(outDir, 'sitemap.xml');
-    const nextSitemap = renderSitemap(sitemapEntries);
+    const fromDisk = sections.has('sitemap');
+    const entries = fromDisk ? collectSitemapEntriesFromDir(outDir, siteBaseUrl) : sitemapEntries;
+    const nextSitemap = renderSitemap(entries);
     const existingSitemap = fs.existsSync(sitemapPath) ? fs.readFileSync(sitemapPath, 'utf8') : null;
     // A no-op rewrite still changes mtime, which makes the uploader send the
     // file again. Skip it when the XML is byte-identical.
     if (existingSitemap !== nextSitemap) {
       writeFileAtomic(sitemapPath, nextSitemap);
-      logPhase(`sitemap.xml: ${sitemapEntries.length} URL(s)`);
+      logPhase(`sitemap.xml: ${entries.length} URL(s)${fromDisk ? ' (from disk)' : ''}`);
     } else {
       unchanged++;
       unchangedPages.push('sitemap.xml');
-      logPhase(`sitemap.xml: unchanged (${sitemapEntries.length} URL(s))`);
+      logPhase(`sitemap.xml: unchanged (${entries.length} URL(s)${fromDisk ? ', from disk' : ''})`);
     }
   }
   if (unchangedPages.length > 0) {
@@ -8752,4 +9113,7 @@ export async function runPublishSite(options: PublishOptions = {}): Promise<void
   }
   const suffix = unchanged > 0 ? ` (${unchanged} unchanged)` : '';
   console.log(chalk.green.bold(`\n📄 Published ${written} pages to ${outDir} in ${fmtPhase(Date.now() - publishStarted)}${suffix}`));
+  } finally {
+    setLbBookAggKeep(false);
+  }
 }

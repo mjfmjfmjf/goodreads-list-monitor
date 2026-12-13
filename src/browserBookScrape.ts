@@ -166,8 +166,8 @@ export function saveBookPage(bookId: string, parsed: BookPageDetails, socials: S
   const ratingsStats = ratingsStatsColumns(parsed.ratingsCountDist);
   withDbLockRetry(() => {
     db.prepare(`
-      INSERT INTO book_page (book_id, publisher, isbn13, isbn10, asin, format, language, description, series, reviews_count, ratings_dist, ratings_mean, ratings_median, ratings_mode, ratings_variance, ratings_stddev, ratings_skewness, ratings_kurtosis, ratings_total, currently_reading, to_read, editions_count, scraped_at)
-      VALUES (@book_id, @publisher, @isbn13, @isbn10, @asin, @format, @language, @description, @series, @reviews_count, @ratings_dist, @ratings_mean, @ratings_median, @ratings_mode, @ratings_variance, @ratings_stddev, @ratings_skewness, @ratings_kurtosis, @ratings_total, @currently_reading, @to_read, @editions_count, @scraped_at)
+      INSERT INTO book_page (book_id, publisher, isbn13, isbn10, asin, format, language, description, series, reviews_count, ratings_dist, ratings_mean, ratings_median, ratings_mode, ratings_variance, ratings_stddev, ratings_skewness, ratings_kurtosis, ratings_total, currently_reading, to_read, editions_count, scraped_at, first_seen)
+      VALUES (@book_id, @publisher, @isbn13, @isbn10, @asin, @format, @language, @description, @series, @reviews_count, @ratings_dist, @ratings_mean, @ratings_median, @ratings_mode, @ratings_variance, @ratings_stddev, @ratings_skewness, @ratings_kurtosis, @ratings_total, @currently_reading, @to_read, @editions_count, @scraped_at, @first_seen)
       ON CONFLICT(book_id) DO UPDATE SET
         publisher=excluded.publisher, isbn13=excluded.isbn13, isbn10=excluded.isbn10,
         asin=excluded.asin, format=excluded.format, language=excluded.language,
@@ -177,7 +177,8 @@ export function saveBookPage(bookId: string, parsed: BookPageDetails, socials: S
         ratings_variance=excluded.ratings_variance, ratings_stddev=excluded.ratings_stddev,
         ratings_skewness=excluded.ratings_skewness, ratings_kurtosis=excluded.ratings_kurtosis,
         ratings_total=excluded.ratings_total, currently_reading=excluded.currently_reading,
-        to_read=excluded.to_read, editions_count=excluded.editions_count, scraped_at=excluded.scraped_at
+        to_read=excluded.to_read, editions_count=excluded.editions_count, scraped_at=excluded.scraped_at,
+        first_seen=COALESCE(book_page.first_seen, excluded.first_seen)
     `).run({
       book_id: bookId,
       publisher: parsed.publisher ?? null,
@@ -195,6 +196,7 @@ export function saveBookPage(bookId: string, parsed: BookPageDetails, socials: S
       to_read: socials.toRead ?? null,
       editions_count: editions ?? null,
       scraped_at: new Date().toISOString(),
+      first_seen: new Date().toISOString(),
     });
   });
 }

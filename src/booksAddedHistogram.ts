@@ -11,6 +11,8 @@ export interface PeriodBucket {
   total: number;
   avgRatings: number;
   maxRatings: number;
+  // Only populated by reports that compute it (currently Book Details Added).
+  medianRatings?: number;
 }
 
 export type BooksAddedUnit = 'day' | 'week' | 'month';

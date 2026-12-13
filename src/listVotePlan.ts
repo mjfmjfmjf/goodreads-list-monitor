@@ -91,8 +91,11 @@ export function reasonTextForBook(book: Pick<TargetBook, 'ratings' | 'avgRating'
 }
 
 // Same English-work source as publishSite (ENGLISH_WORKS_SQL) but keeps ISBN and is_bad.
-// Year is filtered in SQL for the common case (published is the year string) and rechecked in JS.
-const ENGLISH_WORKS_WITH_ISBN_SQL = `
+// The annual-list variant (no year predicate) selects one representative edition
+// per work across all English editions, then filters by publication year in JS,
+// matching the Top Rated by Year report's order.
+function englishWorksWithIsbnSql(options: { year: boolean }): string {
+  return `
   WITH english AS (
     SELECT b.id, b.title, b.author, b.author_id, b.work_id, b.published, b.ratings, b.avg_rating,
            b.genres, b.pages, b.first_seen,
@@ -109,7 +112,7 @@ const ENGLISH_WORKS_WITH_ISBN_SQL = `
     JOIN books b ON b.id = bp.book_id
     WHERE bp.language = 'English'
       AND b.work_id IS NOT NULL AND b.work_id != ''
-      AND b.published LIKE '%' || @yearText || '%'
+      ${options.year ? "AND b.published LIKE '%' || @yearText || '%'" : ''}
   )
   SELECT id, title, author, author_id, work_id, published, ratings, avg_rating, is_work_rep, is_bad, genres, pages, first_seen,
          reviews_count, currently_reading, to_read, editions_count,
@@ -118,6 +121,11 @@ const ENGLISH_WORKS_WITH_ISBN_SQL = `
   FROM english
   WHERE rn = 1
 `;
+}
+
+const ENGLISH_WORKS_WITH_ISBN_SQL = englishWorksWithIsbnSql({ year: true });
+const ANNUAL_ENGLISH_WORKS_WITH_ISBN_SQL = englishWorksWithIsbnSql({ year: false });
+
 
 type EnglishWorkRow = BookPageRow & { isbn13?: string | null; isbn10?: string | null; is_bad?: number | null };
 
@@ -155,6 +163,66 @@ export function selectTargetBooksForYear(options: TargetSelectionOptions): Targe
   targets.sort(compareTargetBooks);
   return targets;
 }
+
+// Publication years for the annual-list voter are not limited to the static
+// report window: 1889–2026 all have an annual Goodreads list.
+export function parseAnnualPublishedYear(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const match = /^(\d{4})/.exec(value);
+  if (!match) return null;
+  const year = parseInt(match[1], 10);
+  return Number.isFinite(year) ? year : null;
+}
+
+// Top Rated by Year order: most ratings first, then average rating, then
+// highest book id (matching publishSite's report comparator).
+export function compareAnnualReportOrder(a: TargetBook, b: TargetBook): number {
+  if (a.ratings !== b.ratings) return b.ratings - a.ratings;
+  if (a.avgRating !== b.avgRating) return b.avgRating - a.avgRating;
+  const aid = Number(a.bookId);
+  const bid = Number(b.bookId);
+  if (Number.isFinite(aid) && Number.isFinite(bid) && aid !== bid) return bid - aid;
+  return b.bookId.localeCompare(a.bookId);
+}
+
+// One pass over all English works, grouped by the representative edition's
+// publication year. This mirrors the Top Rated by Year report ordering without
+// restricting years to the report window.
+export function selectAnnualTargetBooksForYears(years: Iterable<number>): Map<number, TargetBook[]> {
+  const requested = new Set(Array.from(years, Number));
+  const byYear = new Map<number, TargetBook[]>();
+  for (const year of requested) byYear.set(year, []);
+  if (requested.size === 0) return byYear;
+
+  const rows = getDb().prepare(ANNUAL_ENGLISH_WORKS_WITH_ISBN_SQL).all() as EnglishWorkRow[];
+  const deduped = dedupeEnglishWorks(rows) as EnglishWorkRow[];
+
+  for (const row of deduped) {
+    const year = parseAnnualPublishedYear(row.published);
+    if (year === null || !requested.has(year)) continue;
+    if (Number((row as any).is_bad) === 1) continue;
+    const ratings = toInt(row.ratings);
+    const avgRating = typeof row.avg_rating === 'number' ? row.avg_rating : Number(row.avg_rating ?? 0);
+    const isbn13 = (row.isbn13 ?? '').trim() || null;
+    const isbn10 = (row.isbn10 ?? '').trim() || null;
+    byYear.get(year)!.push({
+      bookId: String(row.id),
+      workId: String(row.work_id ?? ''),
+      title: row.title ?? '',
+      author: row.author ?? '',
+      year,
+      avgRating: Number.isFinite(avgRating) ? avgRating : 0,
+      ratings,
+      isbn13,
+      isbn10,
+      preferredIsbn: pickPreferredIsbn(isbn13, isbn10),
+    });
+  }
+
+  for (const targets of byYear.values()) targets.sort(compareAnnualReportOrder);
+  return byYear;
+}
+
 
 export function buildVotePlan(year: number, listId: string, targetBooks: TargetBook[], voteBudget = 100): VotePlan {
   const votableTargets: TargetBook[] = [];

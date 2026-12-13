@@ -4,6 +4,8 @@ import {
   buildVoteActionPlan,
   buildVotePlan,
   compareTargetBooks,
+  compareAnnualReportOrder,
+  parseAnnualPublishedYear,
   pickPreferredIsbn,
   reasonTextForBook,
   type TargetBook,
@@ -46,6 +48,25 @@ describe('listVotePlan', () => {
       book({ bookId: '15', avgRating: 4.7, ratings: 3000 }),
     ];
     expect([...books].sort(compareTargetBooks).map((b) => b.bookId)).toEqual(['15', '30', '10', '20']);
+  });
+
+  it('orders annual targets by ratings desc, avg desc, book_id desc', () => {
+    const books = [
+      book({ bookId: '20', avgRating: 4.9, ratings: 5000 }),
+      book({ bookId: '10', avgRating: 4.7, ratings: 1000 }),
+      book({ bookId: '30', avgRating: 4.7, ratings: 3000 }),
+      book({ bookId: '15', avgRating: 4.7, ratings: 3000 }),
+    ];
+    expect([...books].sort(compareAnnualReportOrder).map((b) => b.bookId)).toEqual(['20', '30', '15', '10']);
+  });
+
+  it('parses publication years for any annual list year, not just the report window', () => {
+    expect(parseAnnualPublishedYear('1942')).toBe(1942);
+    expect(parseAnnualPublishedYear('1889.01.01')).toBe(1889);
+    expect(parseAnnualPublishedYear('2026')).toBe(2026);
+    expect(parseAnnualPublishedYear('Unknown')).toBeNull();
+    expect(parseAnnualPublishedYear('')).toBeNull();
+    expect(parseAnnualPublishedYear(null)).toBeNull();
   });
 
   it('formats reason text', () => {

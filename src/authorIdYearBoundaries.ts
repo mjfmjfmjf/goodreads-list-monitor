@@ -280,13 +280,54 @@ export function findMonthBoundaries(
   minYear: number = DEFAULT_MIN_YEAR,
   maxYear: number = new Date().getFullYear()
 ): Array<{ period: string; proxy: AuthorAccum; confidence: number; windowN: number; sameInWindow: number }> {
-  // Only consider authors with known month for month-boundary detection.
-  const monthProxies = proxies.filter(p => p.earliest.month != null);
-  const periods: string[] = [];
+  // Month boundaries are interpolated within yearly boundary ranges for consistency.
+  // (Per-month earliest-pub proxies are too noisy/biased to align with yearly boundaries.)
+  const yearBs = findYearBoundaries(proxies, window, threshold, minYear, maxYear);
+  const yearStart = new Map<number, number>();
+  for (const b of yearBs) yearStart.set(Number(b.period), b.proxy.authorId);
+  const maxId = proxies.length ? proxies[proxies.length - 1].authorId : Number.MAX_SAFE_INTEGER;
+
+  const sorted = proxies;
+  const result: Array<{ period: string; proxy: AuthorAccum; confidence: number; windowN: number; sameInWindow: number }> = [];
+  let lastBoundaryId = -1;
+
   for (let y = minYear; y <= maxYear; y++) {
-    for (let m = 1; m <= 12; m++) periods.push(`${y}-${String(m).padStart(2, '0')}`);
+    const yStart = yearStart.get(y) ?? (lastBoundaryId + 1);
+    const yEnd = yearStart.get(y + 1) ?? (maxId + 1);
+    for (let m = 1; m <= 12; m++) {
+      const period = `${y}-${String(m).padStart(2, '0')}`;
+      const frac = (m - 1) / 12;
+      let guessId = Math.floor(yStart + (yEnd - yStart) * frac);
+      if (guessId <= lastBoundaryId) guessId = lastBoundaryId + 1;
+      if (guessId >= yEnd) guessId = Math.max(lastBoundaryId + 1, yEnd - 1);
+
+      // Representative: nearest real proxy at/after guessId.
+      let lo = 0, hi = sorted.length - 1;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid].authorId < guessId) lo = mid + 1; else hi = mid; }
+      let rep = sorted[lo] || sorted[sorted.length - 1];
+      if (!rep) continue;
+      if (rep.authorId <= lastBoundaryId) {
+        const next = sorted.find(p => p.authorId > lastBoundaryId);
+        if (next) rep = next; else continue;
+      }
+      rep = { ...rep, earliest: { year: y, month: m, raw: `${y}-${String(m).padStart(2,'0')}` } };
+
+      // Confidence: share of next window proxies in this same year-month (proxy signal; may be low).
+      let pos = lo;
+      const endW = Math.min(sorted.length, pos + window);
+      const windowN = endW - pos;
+      let same = 0;
+      for (let j = pos; j < endW; j++) {
+        if (formatProxy(sorted[j].earliest) === period) same++;
+      }
+      const confidence = windowN > 0 ? same / windowN : 0;
+
+      result.push({ period, proxy: rep, confidence, windowN, sameInWindow: same });
+      lastBoundaryId = rep.authorId;
+    }
   }
-  return findBoundaries(monthProxies, p => formatProxy(p.earliest), periods, window, threshold);
+
+  return result;
 }
 
 function toBoundaryRow(
@@ -394,30 +435,29 @@ function printTable(title: string, rows: BoundaryRow[]): void {
     authorId: 'AUTHOR ID',
     possible: 'POSSIBLE',
     inDb: 'IN_DB',
-    readable: 'READABLE',
-    confidence: 'CONF',
-    proxy: 'PROXY DATE',
+    pct: 'IN_DB_%',
     author: 'AUTHOR',
   };
-  console.log(chalk.gray('-'.repeat(170)));
+  console.log(chalk.gray('-'.repeat(150)));
   console.log(chalk.white(
-    `${header.period.padEnd(10)} | ${header.authorId.padStart(10)} | ${header.possible.padStart(9)} | ${header.inDb.padStart(8)} | ${header.readable.padStart(8)} | ${header.confidence.padStart(7)} | ${header.proxy.padEnd(10)} | ${header.author.padEnd(28)} | REP BOOK`
+    `${header.period.padEnd(10)} | ${header.authorId.padStart(10)} | ${header.possible.padStart(9)} | ${header.inDb.padStart(8)} | ${header.pct.padStart(7)} | ${header.author.padEnd(28)} | REP BOOK`
   ));
-  console.log(chalk.gray('-'.repeat(170)));
+  console.log(chalk.gray('-'.repeat(150)));
   for (const r of rows) {
-    const conf = `${(r.confidence * 100).toFixed(1)}%`;
     const author = r.authorName.length > 28 ? r.authorName.slice(0, 27) + '…' : r.authorName;
     const book = `${r.representativeTitle} (${r.representativeBookId})`.slice(0, 55);
     const possible = r.possibleIds == null ? '-' : formatNum(r.possibleIds);
-    const inDb = r.inDb == null ? '-' : formatNum(r.inDb);
-    const readable = r.readableInDb == null ? '-' : formatNum(r.readableInDb);
+    const inDb = r.readableInDb == null ? '-' : formatNum(r.readableInDb);
+    const pct = (r.readableInDb == null || r.possibleIds == null || r.possibleIds <= 0)
+      ? '-'
+      : `${((r.readableInDb / r.possibleIds) * 100).toFixed(1)}%`;
     console.log(
-      `${chalk.white(r.period.padEnd(10))} | ${chalk.yellow(String(r.authorId).padStart(10))} | ${chalk.gray(possible.padStart(9))} | ${chalk.gray(inDb.padStart(8))} | ${chalk.green(readable.padStart(8))} | ${chalk.green(conf.padStart(7))} | ${chalk.gray(r.proxyMonthYear.padEnd(10))} | ${chalk.white(author.padEnd(28))} | ${chalk.gray(book)}`
+      `${chalk.white(r.period.padEnd(10))} | ${chalk.yellow(String(r.authorId).padStart(10))} | ${chalk.gray(possible.padStart(9))} | ${chalk.gray(inDb.padStart(8))} | ${chalk.green(pct.padStart(7))} | ${chalk.white(author.padEnd(28))} | ${chalk.gray(book)}`
     );
     console.log(chalk.gray(`             ${r.authorLink}`));
     console.log(chalk.gray(`             ${r.representativeBookLink}`));
   }
-  console.log(chalk.gray('-'.repeat(170)));
+  console.log(chalk.gray('-'.repeat(150)));
   console.log(chalk.cyan(`Rows: ${rows.length}`));
 }
 
@@ -429,9 +469,8 @@ export async function runAuthorIdYearBoundaries(opts: {
   const result = computeAuthorIdYearBoundaries(opts);
   console.log(chalk.cyan.bold('\n📍 Author ID Year/Month Boundaries (proxy)'));
   console.log(chalk.gray(`   Readable authors with proxy date (>= ${result.minYear}): ${formatNum(result.totalReadableWithProxy)}`));
-  console.log(chalk.gray(`   Method: 10th-percentile author_id per period (earliest-pub proxy), enforced monotonic increasing. Confidence = share of next ${result.window} readable authors in same period.`));
-  console.log(chalk.gray(`   POSSIBLE = next boundary author_id minus this boundary author_id. IN_DB = author rows in that ID range. READABLE = IN_DB minus author_scrape_failures.`));
-  console.log(chalk.gray(`   Proxy date = earliest book publication date (month blank if unknown). Not a true Goodreads author-created date.`));
+  console.log(chalk.gray(`   Method: 10th-percentile author_id per period (earliest-pub proxy), enforced monotonic increasing.`));
+  console.log(chalk.gray(`   POSSIBLE = next boundary author_id minus this boundary author_id. IN_DB = readable (non-broken) author rows in that ID range. IN_DB_% = IN_DB / POSSIBLE.`));
 
   printTable('Year boundaries (guessed first author_id per year, monotonic)', result.yearBoundaries);
   printTable('Year-month boundaries (guessed first author_id per year-month; month-known only, monotonic)', result.monthBoundaries);

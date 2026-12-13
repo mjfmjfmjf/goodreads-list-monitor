@@ -2,6 +2,8 @@
 
 Goodreads Zeitgeist is a set of static reports generated from a Goodreads scraping project and published at [philmcrew.com/goodreads_zeitgeist/index.html](https://philmcrew.com/goodreads_zeitgeist/index.html).
 
+As of 2026-12-12, the scraping project covers 25 million `book_id`, 3.2 million `author_id`, 7.8 million `work_id`, 584 thousand book details, 124 thousand lists, and more.
+
 As of 2026-11-22, the scraping project covers 21 million `book_id`, 2 million `author_id`, 6.6 million `work_id`, 461 thousand book details, 123 thousand lists, and more.
 
 ## Origin of the Goodreads Zeitgeist Project

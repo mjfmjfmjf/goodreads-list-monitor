@@ -3,7 +3,7 @@ import path from 'node:path';
 import chalk from 'chalk';
 import { loadLibraryExportCache, type LibraryExport } from './libraryExport.ts';
 import { normalizeAuthor, normalizeTitle } from './utils.ts';
-import { runLifeInBooks } from './lifeInBooks.ts';
+import { runLifeInBooks, type LifeInBooksOptions } from './lifeInBooks.ts';
 import { runYearInBooks, type YearInBooksOptions } from './yearInBooks.ts';
 
 // Personal reading summaries are published as static pages, but they are not
@@ -146,8 +146,10 @@ async function captureTextReport(render: () => Promise<void>): Promise<string> {
   return renderCapturedReport(lines);
 }
 
-export function renderLifeInBooksReport(): Promise<string> {
-  return captureTextReport(() => runLifeInBooks());
+export function renderLifeInBooksReport(
+  run: (options?: LifeInBooksOptions) => Promise<void> = runLifeInBooks,
+): Promise<string> {
+  return captureTextReport(() => run({ live: true }));
 }
 
 // Live catch-up is only meaningful for the current year. The static publisher

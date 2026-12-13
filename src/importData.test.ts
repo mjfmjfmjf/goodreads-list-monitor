@@ -653,7 +653,7 @@ function makeBookPageDb(): InstanceType<typeof Database> {
     ratings_dist TEXT, ratings_mean REAL, ratings_median INTEGER, ratings_mode INTEGER,
     ratings_variance REAL, ratings_stddev REAL, ratings_skewness REAL, ratings_kurtosis REAL,
     ratings_total INTEGER, currently_reading INTEGER, to_read INTEGER, editions_count INTEGER,
-    scraped_at TEXT)`);
+    scraped_at TEXT, first_seen TEXT)`);
   return db;
 }
 

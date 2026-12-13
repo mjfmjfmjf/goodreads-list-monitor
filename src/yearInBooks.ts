@@ -121,11 +121,11 @@ export function parseRating(entry: LibraryEntry): number | undefined {
   return v;
 }
 
-// A rating is *displayed* at its rounded star level — Goodreads now allows
-// quarter-star ratings (data-rating="3.75"), which read as 4★ in a whole-star
-// histogram — while every numeric summary keeps the exact value for averages.
+// Goodreads now allows quarter-star ratings (data-rating="3.75"), so the
+// histogram keeps quarter-star buckets instead of rounding to whole stars.
+// Every numeric summary still uses the exact value for averages.
 export function starBucket(rating: number): number {
-  return Math.max(1, Math.min(5, Math.round(rating)));
+  return Math.max(1, Math.min(5, Math.round(rating * 4) / 4));
 }
 
 function exampleText(entries: LibraryEntry[], bucketOf: (entry: LibraryEntry) => string): Map<string, string> {

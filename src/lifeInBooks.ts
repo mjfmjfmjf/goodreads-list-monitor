@@ -15,10 +15,11 @@ import {
   renderBookshelves,
   renderTags,
   parseRating,
-  readingDays
+  readingDays,
+  mergeLiveReads
 } from './yearInBooks.ts';
 import { LibraryEntry, LibraryExport } from './libraryExport.ts';
-import { fetchLiveAllReads } from './reviewListSync.ts';
+import { fetchLiveAllReads, maybeSyncLiveReads } from './reviewListSync.ts';
 
 export interface LifeInBooksOptions {
   export?: string;
@@ -28,6 +29,8 @@ export interface LifeInBooksOptions {
   voteBooks?: string;
   userId?: string;
   maxPages?: string | number;
+  // Catch up reads made since the cached CSV export (current year only).
+  live?: boolean;
 }
 
 function renderLifeStats(ctx: SectionContext): string[] {
@@ -133,6 +136,25 @@ export async function runLifeInBooks(options: LifeInBooksOptions = {}): Promise<
     liveSourceNote = chalk.gray(`   Source: live review-list page for user ${chalk.white(options.userId)} (${result.pagesFetched} page${result.pagesFetched === 1 ? '' : 's'} walked) — no CSV export needed. Publisher data is not on the review-list page, so the Publishers section will be empty.`);
   } else {
     library = await getLibrary(options);
+
+    if (options.live) {
+      const currentYear = String(new Date().getFullYear());
+      const sync = await maybeSyncLiveReads(library, currentYear);
+      if (sync && sync.entries.length > 0) {
+        const { added, updated } = mergeLiveReads(library, sync.entries);
+        const changes = [
+          added > 0 ? `${added} new` : '',
+          updated > 0 ? `${updated} updated` : ''
+        ].filter(Boolean).join(' + ');
+        if (changes) {
+          console.log(chalk.green(
+            `\n   ✳️  Live review-list sync: ${changes} since your last CSV export (${sync.pagesFetched} page${sync.pagesFetched === 1 ? '' : 's'} walked; ${sync.stoppedReason === 'caught-up' ? 'caught up' : sync.stoppedReason}).`
+          ));
+        }
+      } else if (sync) {
+        console.log(chalk.gray(`   (Live review-list sync: no new reads since your last CSV export — ${sync.pagesFetched} page${sync.pagesFetched === 1 ? '' : 's'} walked.)`));
+      }
+    }
   }
 
   const requireReviews = options.requireReviews === true;

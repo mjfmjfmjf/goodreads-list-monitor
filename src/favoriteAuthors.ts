@@ -5,7 +5,6 @@ import { splitAuthorNames } from './bookMatch.ts';
 import { normalizeAuthor } from './utils.ts';
 import { starBucket } from './yearInBooks.ts';
 
-const STAR_LABELS = [5, 4, 3, 2, 1] as const;
 
 const SORTS = ['avgRating', 'books'] as const;
 type SortBy = typeof SORTS[number];
@@ -98,8 +97,8 @@ export function groupRatedRows(entries: LibraryEntry[], extract: GroupExtractor)
       groups.set(extracted.key, group);
     }
     group.ratings.push(rating);
-    // Bucket fractional ratings into their rounded whole star for the
-    // per-author ★ breakdown; `ratings` keeps the exact value for the average.
+    // Keep quarter-/half-star ratings in their own bucket for the per-author ★
+    // breakdown; `ratings` keeps the exact value for the average.
     const bucket = starBucket(rating);
     group.stars.set(bucket, (group.stars.get(bucket) || 0) + 1);
     group.entries.push(entry);
@@ -184,9 +183,9 @@ export async function runGroupedCommand(options: GroupedCommandOptions = {}, cfg
 
   for (let i = 0; i < countToDisplay; i++) {
     const row = qualified[i];
-    const breakdown = STAR_LABELS
+    const breakdown = Array.from(row.stars.keys())
+      .sort((a, b) => b - a)
       .map(star => `${star}★: ${(row.stars.get(star) || 0).toLocaleString()}`)
-      .filter(s => !s.endsWith(': 0'))
       .join(', ');
     console.log(
       `${(i + 1).toString().padStart(4, ' ')}. ${chalk.white(row.name)}\n` +

@@ -37,7 +37,7 @@ describe('parseRating behavior via groupRatedRows', () => {
     expect(Object.fromEntries(result.rows[0].stars)).toEqual({ 5: 1, 4: 1, 3: 1 });
   });
 
-  it('buckets a fractional rating into its rounded star but keeps the exact average', () => {
+  it('keeps a quarter-star rating in its own bucket but keeps the exact average', () => {
     const result = groupRatedRows(
       [
         entry({ id: '1', myRating: '3.75' }),
@@ -48,7 +48,7 @@ describe('parseRating behavior via groupRatedRows', () => {
     expect(result.reviewedBooks).toBe(2);
     expect(result.rows[0].books).toBe(2);
     expect(result.rows[0].avg).toBe(3.875); // (3.75 + 4) / 2
-    expect(Object.fromEntries(result.rows[0].stars)).toEqual({ 4: 2 }); // 3.75 rounds to the 4★ column, never a 3.75 column
+    expect(Object.fromEntries(result.rows[0].stars)).toEqual({ 3.75: 1, 4: 1 });
   });
 
   it('skips unrated books (0 or empty My Rating)', () => {

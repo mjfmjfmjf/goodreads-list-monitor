@@ -902,6 +902,7 @@ export interface BookPageImportRow {
   toRead?: number | null;
   editionsCount?: number | null;
   scrapedAt?: string;
+  firstSeen?: string;
 }
 
 export function decodeBookPageRow(headers: string[], fields: (string | null)[]): BookPageImportRow | null {
@@ -927,6 +928,7 @@ export function decodeBookPageRow(headers: string[], fields: (string | null)[]):
     toRead: toInt(get('to_read')),
     editionsCount: toInt(get('editions_count')),
     scrapedAt: get('scraped_at') ?? undefined,
+    firstSeen: get('first_seen') ?? undefined,
   };
 }
 
@@ -937,8 +939,8 @@ export async function importBookPagesFile(
 ): Promise<{ total: number }> {
   const known = db.prepare('SELECT scraped_at FROM book_page WHERE book_id = ?');
   const upsert = db.prepare(`
-    INSERT INTO book_page (book_id, publisher, isbn13, isbn10, asin, format, language, description, series, reviews_count, ratings_dist, ratings_mean, ratings_median, ratings_mode, ratings_variance, ratings_stddev, ratings_skewness, ratings_kurtosis, ratings_total, currently_reading, to_read, editions_count, scraped_at)
-      VALUES (@bookId, @publisher, @isbn13, @isbn10, @asin, @format, @language, @description, @series, @reviews_count, @ratings_dist, @ratings_mean, @ratings_median, @ratings_mode, @ratings_variance, @ratings_stddev, @ratings_skewness, @ratings_kurtosis, @ratings_total, @currently_reading, @to_read, @editions_count, @scraped_at)
+    INSERT INTO book_page (book_id, publisher, isbn13, isbn10, asin, format, language, description, series, reviews_count, ratings_dist, ratings_mean, ratings_median, ratings_mode, ratings_variance, ratings_stddev, ratings_skewness, ratings_kurtosis, ratings_total, currently_reading, to_read, editions_count, scraped_at, first_seen)
+      VALUES (@bookId, @publisher, @isbn13, @isbn10, @asin, @format, @language, @description, @series, @reviews_count, @ratings_dist, @ratings_mean, @ratings_median, @ratings_mode, @ratings_variance, @ratings_stddev, @ratings_skewness, @ratings_kurtosis, @ratings_total, @currently_reading, @to_read, @editions_count, @scraped_at, @first_seen)
       ON CONFLICT(book_id) DO UPDATE SET
         publisher=CASE WHEN publisher IS NULL OR TRIM(publisher) = '' THEN excluded.publisher ELSE publisher END,
         isbn13=CASE WHEN isbn13 IS NULL OR TRIM(isbn13) = '' THEN excluded.isbn13 ELSE isbn13 END,
@@ -954,7 +956,13 @@ export async function importBookPagesFile(
         ratings_stddev=excluded.ratings_stddev, ratings_skewness=excluded.ratings_skewness,
         ratings_kurtosis=excluded.ratings_kurtosis, ratings_total=excluded.ratings_total,
         currently_reading=excluded.currently_reading, to_read=excluded.to_read,
-        editions_count=excluded.editions_count, scraped_at=excluded.scraped_at
+        editions_count=excluded.editions_count, scraped_at=excluded.scraped_at,
+        first_seen=CASE
+          WHEN book_page.first_seen IS NULL THEN excluded.first_seen
+          WHEN excluded.first_seen IS NULL THEN book_page.first_seen
+          WHEN excluded.first_seen < book_page.first_seen THEN excluded.first_seen
+          ELSE book_page.first_seen
+        END
   `);
   let total = 0;
   await readCsvGz(file, (headers, fields) => {
@@ -983,6 +991,7 @@ export async function importBookPagesFile(
       to_read: row.toRead ?? null,
       editions_count: row.editionsCount ?? null,
       scraped_at: row.scrapedAt || new Date().toISOString(),
+      first_seen: row.firstSeen ?? row.scrapedAt ?? new Date().toISOString(),
     });
     if (existing) counts.bookPagesUpdated++;
     else counts.bookPagesInserted++;
