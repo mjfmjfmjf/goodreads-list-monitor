@@ -21,6 +21,7 @@ uploadHostpapa.sh
 # Large data/cache files
 authorsCache.json
 booksCache.json
+annualListIdsCache.json
 libraryExportCache.json
 libraryExportCache.*.json
 auditReport.txt

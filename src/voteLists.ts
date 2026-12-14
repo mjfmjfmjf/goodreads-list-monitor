@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import path from 'node:path';
 import { BrowserContext, Page } from 'playwright';
 import { getDb } from './db.ts';
 import { launchBrowserProfile, checkBrowserLogin } from './browserSession.ts';
@@ -19,6 +20,7 @@ import {
   type TargetBook,
 } from './listVotePlan.ts';
 import {
+  ANNUAL_LIST_ID_CACHE_FILE,
   loadAnnualListEntries,
   parseYearSelection,
   resolveAnnualListTargets,
@@ -1167,10 +1169,25 @@ export async function runVoteLists(options: VoteListsOptions = {}): Promise<void
     const yearSpec = options.years ?? (options.year !== undefined ? String(options.year) : undefined);
     const years = parseYearSelection(yearSpec, options.all === true, entries);
     console.log(chalk.gray(`   Annual lists: ${years.length} year(s) (${years[0]}..${years[years.length - 1]})`));
-    const targets = await resolveAnnualListTargets(entries, years);
+    const aliasFailures: string[] = [];
+    const targets = await resolveAnnualListTargets(entries, years, {
+      cacheFile: path.resolve(process.cwd(), ANNUAL_LIST_ID_CACHE_FILE),
+      strict: false,
+      onError: (year, error) => {
+        aliasFailures.push(`${year}: ${errorText(error).slice(0, 140)}`);
+        console.log(chalk.yellow(`   year ${year}: could not resolve its list (${errorText(error).slice(0, 140)}); skipping this year`));
+      },
+    });
+    if (aliasFailures.length > 0) {
+      console.log(chalk.yellow(`   Skipping ${aliasFailures.length} year(s) whose list could not be resolved. Rerun to retry them.`));
+    }
+    if (targets.length === 0) {
+      throw new Error(`Could not resolve any of the requested annual lists: ${aliasFailures.join(' | ')}`);
+    }
     mappings = targets.map((target) => ({ year: target.year, listId: target.listId }));
     console.log(chalk.gray('   Selecting English works in Top Rated by Year order (ratings desc, ISBN-only pass)...'));
-    annualTargets = selectAnnualTargetBooksForYears(years);
+    // Select only for the years that actually resolved; skipped years get no plan.
+    annualTargets = selectAnnualTargetBooksForYears(mappings.map((mapping) => mapping.year));
   } else {
     mappings = options.all
       ? [...HIGHEST_RATED_YEAR_LISTS].sort((a, b) => a.year - b.year)

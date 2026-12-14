@@ -3,9 +3,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  ANNUAL_LIST_ID_CACHE_FILE,
   extractNumericListId,
+  isRetryableAliasError,
   loadAnnualListEntries,
   parseYearSelection,
+  resolveAliasWithRetry,
   resolveAnnualListTargets,
   type AnnualListEntry,
 } from './annualLists.ts';
@@ -104,6 +107,74 @@ describe('resolveAnnualListTargets', () => {
     await expect(resolveAnnualListTargets([alias], [2026], { resolveAlias: async () => null })).rejects.toThrow(
       /Could not resolve annual list for 2026/,
     );
+  });
+
+  it('skips a failing alias instead of aborting when strict is false', async () => {
+    const alias = (year: number): AnnualListEntry =>
+      entry(year, `best_of_year/${year}`, `https://www.goodreads.com/list/best_of_year/${year}`);
+    const errors: number[] = [];
+    const targets = await resolveAnnualListTargets([alias(2002), alias(2003)], [2002, 2003], {
+      resolveAlias: async (url) => {
+        if (url.endsWith('/2002')) throw new Error('Alias resolve timed out after 20s');
+        return '76';
+      },
+      sleep: async () => {},
+      strict: false,
+      onError: (year) => errors.push(year),
+    });
+    expect(targets).toEqual([{ year: 2003, listId: '76', url: 'https://www.goodreads.com/list/best_of_year/2003' }]);
+    expect(errors).toEqual([2002]);
+  });
+
+  it('caches resolved alias ids and reuses them without another lookup', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'annual-cache-'));
+    const cacheFile = path.join(dir, ANNUAL_LIST_ID_CACHE_FILE);
+    const alias = entry(2026, 'best_of_year/2026', 'https://www.goodreads.com/list/best_of_year/2026');
+    const resolveAlias = vi.fn(async () => '350755');
+    const sleep = vi.fn(async () => {});
+    try {
+      const first = await resolveAnnualListTargets([alias], [2026], { resolveAlias, sleep, cacheFile });
+      expect(first[0].listId).toBe('350755');
+      expect(JSON.parse(fs.readFileSync(cacheFile, 'utf8'))).toEqual({ '2026': '350755' });
+
+      const second = await resolveAnnualListTargets([alias], [2026], { resolveAlias, sleep, cacheFile });
+      expect(second[0].listId).toBe('350755');
+      expect(resolveAlias).toHaveBeenCalledTimes(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('resolveAliasWithRetry', () => {
+  it('retries a stalled alias once after the cooldown', async () => {
+    const fetchOnce = vi.fn()
+      .mockRejectedValueOnce(new Error('Alias resolve timed out after 20s: https://www.goodreads.com/list/best_of_year/2002'))
+      .mockResolvedValueOnce('77');
+    const sleep = vi.fn(async () => {});
+    await expect(resolveAliasWithRetry('https://www.goodreads.com/list/best_of_year/2002', { fetchOnce, sleep }))
+      .resolves.toBe('77');
+    expect(fetchOnce).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledWith(65_000);
+  });
+
+  it('does not retry anti-bot interstitials', async () => {
+    const fetchOnce = vi.fn(async () => {
+      throw new Error('Received HTTP 202 resolving https://www.goodreads.com/list/best_of_year/2002');
+    });
+    const sleep = vi.fn(async () => {});
+    await expect(resolveAliasWithRetry('https://www.goodreads.com/list/best_of_year/2002', { fetchOnce, sleep }))
+      .rejects.toThrow(/202/);
+    expect(fetchOnce).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('classifies stalls as retryable and interstitials as not', () => {
+    expect(isRetryableAliasError(new Error('Alias resolve timed out after 20s: x'))).toBe(true);
+    expect(isRetryableAliasError(new Error('This operation was aborted'))).toBe(true);
+    expect(isRetryableAliasError(new Error('fetch failed'))).toBe(true);
+    expect(isRetryableAliasError(new Error('Received HTTP 403 resolving x'))).toBe(false);
+    expect(isRetryableAliasError(new Error('Received HTTP 429 resolving x'))).toBe(false);
   });
 });
 

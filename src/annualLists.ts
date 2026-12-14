@@ -21,10 +21,21 @@ export interface AnnualListTarget {
 }
 
 export const ANNUAL_LIST_CONFIG_FILE = 'bulkBestBooksOfYear.json';
+// Alias resolutions are cached because `--years 2002-2026` needs ~23 redirect
+// lookups; re-fetching them every run is slow and one stall used to kill the run.
+export const ANNUAL_LIST_ID_CACHE_FILE = 'annualListIdsCache.json';
+// One retry after the repo-standard cooldown, never for anti-bot interstitials.
+const ALIAS_RETRY_COOLDOWN_MS = 65_000;
 
 export interface ResolveAnnualListDeps {
   resolveAlias?: (url: string) => Promise<string | null>;
   sleep?: (ms: number) => Promise<void>;
+  /** When set, resolved alias ids are read from / written to this JSON file. */
+  cacheFile?: string;
+  /** Default true: an unresolvable alias rejects. When false, that year is skipped. */
+  strict?: boolean;
+  /** Called for each skipped year when strict is false. */
+  onError?: (year: number, error: unknown) => void;
 }
 
 function entryYear(entry: AnnualListEntry): number {
@@ -126,9 +137,9 @@ export function extractNumericListId(ref: string | null | undefined): string | n
   return null;
 }
 
-async function resolveAliasHttp(url: string): Promise<string | null> {
+async function resolveAliasHttpOnce(url: string, timeoutMs = 20_000): Promise<string | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       redirect: 'follow',
@@ -142,8 +153,71 @@ async function resolveAliasHttp(url: string): Promise<string | null> {
     const id = extractNumericListId(response.url);
     if (!id) throw new Error(`Could not derive a numeric list id from ${response.url}`);
     return id;
+  } catch (error: any) {
+    if (error?.name === 'AbortError') {
+      throw new Error(`Alias resolve timed out after ${Math.round(timeoutMs / 1000)}s: ${url}`);
+    }
+    throw error;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+function annualErrorText(error: unknown): string {
+  return String((error as any)?.message ?? error);
+}
+
+// A stall/abort/network failure is transient, so allow one retry after the
+// repo-standard cooldown. Anti-bot interstitials are never retried.
+export function isRetryableAliasError(error: unknown): boolean {
+  const text = annualErrorText(error);
+  if (/Received HTTP (202|403|429)/.test(text)) return false;
+  return /timed out|timeout|abort|network|fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up/i.test(text);
+}
+
+export interface ResolveAliasDeps {
+  fetchOnce?: (url: string) => Promise<string | null>;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export async function resolveAliasWithRetry(
+  url: string,
+  deps: ResolveAliasDeps = {},
+): Promise<string | null> {
+  const fetchOnce = deps.fetchOnce ?? resolveAliasHttpOnce;
+  const sleep = deps.sleep ?? defaultSleep;
+  try {
+    return await fetchOnce(url);
+  } catch (error) {
+    if (!isRetryableAliasError(error)) throw error;
+    console.log(`   alias ${url} stalled (${annualErrorText(error)}); cooling down ${ALIAS_RETRY_COOLDOWN_MS / 1000}s, then retrying once...`);
+  }
+  await sleep(ALIAS_RETRY_COOLDOWN_MS);
+  return fetchOnce(url);
+}
+
+export function loadAnnualListIdCache(file: string): Record<string, string> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [year, id] of Object.entries(parsed)) {
+      if (/^\d{4}$/.test(year) && typeof id === 'string' && /^\d+$/.test(id)) out[year] = id;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveAnnualListIdCache(file: string, cache: Record<string, string>): void {
+  try {
+    const sorted = Object.fromEntries(
+      Object.entries(cache).sort(([a], [b]) => Number(a) - Number(b)),
+    );
+    fs.writeFileSync(file, `${JSON.stringify(sorted, null, 2)}\n`);
+  } catch {
+    // Cache is best-effort; a failed write must not break resolution.
   }
 }
 
@@ -160,8 +234,10 @@ export async function resolveAnnualListTargets(
   deps: ResolveAnnualListDeps = {},
 ): Promise<AnnualListTarget[]> {
   const byYear = new Map(entries.map((entry) => [entryYear(entry), entry]));
-  const resolveAlias = deps.resolveAlias ?? resolveAliasHttp;
+  const resolveAlias = deps.resolveAlias ?? resolveAliasWithRetry;
   const sleep = deps.sleep ?? defaultSleep;
+  const cacheFile = deps.cacheFile;
+  const cache = cacheFile ? loadAnnualListIdCache(cacheFile) : null;
   const targets: AnnualListTarget[] = [];
   let aliasFetches = 0;
 
@@ -170,12 +246,35 @@ export async function resolveAnnualListTargets(
     if (!entry) throw new Error(`No annual "Best Books of ${year}" list in ${ANNUAL_LIST_CONFIG_FILE}`);
     let listId = extractNumericListId(entry.id) ?? extractNumericListId(entry.url);
     if (!listId) {
-      if (aliasFetches > 0) {
-        await sleep(1000 + Math.floor(Math.random() * 1000));
+      const cached = cache?.[String(year)];
+      if (cached) {
+        listId = cached;
+      } else {
+        if (aliasFetches > 0) {
+          await sleep(1000 + Math.floor(Math.random() * 1000));
+        }
+        try {
+          aliasFetches++;
+          listId = await resolveAlias(entry.url);
+        } catch (error) {
+          if (deps.strict === false) {
+            deps.onError?.(year, error);
+            continue;
+          }
+          throw error;
+        }
+        if (!listId) {
+          if (deps.strict === false) {
+            deps.onError?.(year, new Error(`Could not resolve annual list for ${year} (${entry.url})`));
+            continue;
+          }
+          throw new Error(`Could not resolve annual list for ${year} (${entry.url})`);
+        }
+        if (cache && cacheFile) {
+          cache[String(year)] = listId;
+          saveAnnualListIdCache(cacheFile, cache);
+        }
       }
-      listId = await resolveAlias(entry.url);
-      aliasFetches++;
-      if (!listId) throw new Error(`Could not resolve annual list for ${year} (${entry.url})`);
     }
     targets.push({ year, listId, url: entry.url });
   }
