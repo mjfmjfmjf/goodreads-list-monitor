@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectMyVotedBookIdsFromHtml } from './voteLists.ts';
+import { detectMyVotedBookIdsFromHtml, listVotePath, nextVoteSlot } from './voteLists.ts';
 
 function span(id: string, extra = ''): string {
   return `<span id="list_book_voted_${id}"${extra}> added to your list (<span class="place"></span>) <a href="#" onclick="removeBookById(${id}); return false;">remove</a> </span>`;
@@ -36,5 +36,45 @@ describe('detectMyVotedBookIdsFromHtml', () => {
   it('does not double-count hidden remove links when voted spans are present', () => {
     const html = span('123', ' style="display:none"');
     expect(detectMyVotedBookIdsFromHtml(html)).toEqual(new Set());
+  });
+});
+
+describe('nextVoteSlot', () => {
+  it('writes to the first empty slot after the filled votes', () => {
+    expect(nextVoteSlot(['111', '222', '', ''])).toBe(2);
+  });
+
+  it('appends when the form lists fewer slots than the cap', () => {
+    expect(nextVoteSlot(['111', '222'])).toBe(2);
+  });
+
+  it('treats a gap left by a removal as a free slot', () => {
+    expect(nextVoteSlot(['111', '', '333'])).toBe(1);
+  });
+
+  it('returns null when the 100-vote cap is reached', () => {
+    const full = Array.from({ length: 100 }, (_, i) => String(100 + i));
+    expect(nextVoteSlot(full)).toBeNull();
+  });
+
+  it('honours a lower cap', () => {
+    expect(nextVoteSlot(['111', '222', '333'], 2)).toBeNull();
+  });
+});
+
+describe('listVotePath', () => {
+  it('keeps the numeric id and slug from the list URL', () => {
+    expect(listVotePath('https://www.goodreads.com/list/show/350755.Best_Books_of_2026', '350755'))
+      .toBe('/list/vote/350755.Best_Books_of_2026');
+  });
+
+  it('ignores query strings and pagination', () => {
+    expect(listVotePath('https://www.goodreads.com/list/show/350755?page=3', '350755'))
+      .toBe('/list/vote/350755');
+  });
+
+  it('falls back to the given id when the URL has no /list/show/ segment', () => {
+    expect(listVotePath('https://www.goodreads.com/list/show', '350755'))
+      .toBe('/list/vote/350755');
   });
 });

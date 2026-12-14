@@ -302,6 +302,51 @@ async function mutationDelay(): Promise<void> {
   await sleep(ms);
 }
 
+// Goodreads' list page posts the whole #voteForm to /list/vote/<list> from
+// removeBook(), addBook()/submit_votes(), changeNumber(), and the comments
+// onchange handler. Those posts are asynchronous: navigating to the next book
+// before the request finishes cancels it, leaving the UI looking changed while
+// the server never saved it. Every mutation must await this POST.
+async function clickAndAwaitVotePost(
+  page: Page,
+  click: () => Promise<boolean | void>,
+  timeoutMs = 25_000,
+): Promise<boolean> {
+  const wait = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && /\/list\/vote\//.test(response.url()),
+    { timeout: timeoutMs },
+  ).then((response) => response.ok()).catch(() => false);
+  let clicked = false;
+  try {
+    clicked = (await click()) !== false;
+  } catch {
+    clicked = false;
+  }
+  if (!clicked) {
+    void wait; // nothing was clicked; let the waiter settle in the background
+    return false;
+  }
+  return await wait;
+}
+
+// The list vote form always renders 100 `books[n]` slots; the order of the
+// slots is the vote order, and the first empty one is where addBook() writes.
+export function nextVoteSlot(bookIdsInSlotOrder: Array<string | null | undefined>, cap = 100): number | null {
+  const limit = Math.min(cap, 100);
+  for (let i = 0; i < limit; i++) {
+    if (i >= bookIdsInSlotOrder.length) return i;
+    if (!String(bookIdsInSlotOrder[i] ?? '').trim()) return i;
+  }
+  return null;
+}
+
+// `/list/vote/350755.Best_Books_of_2026` — keep the list's slug when the
+// current URL has one; fall back to the numeric id.
+export function listVotePath(listPageUrl: string, listId: string): string {
+  const match = String(listPageUrl).match(/\/list\/show\/([^/?#]+)/);
+  return `/list/vote/${match?.[1] ?? String(listId)}`;
+}
+
 // Goodreads renders <span id="list_book_voted_<id>" style="display:none"> for
 // EVERY book; the span is only shown when the logged-in user has voted for it.
 // Only visible spans (no inline display:none) count as votes.
@@ -393,9 +438,9 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
   if ((await byVotedSpan.count()) > 0) {
     const visible = await byVotedSpan.isVisible().catch(() => false);
     if (visible) {
-      await byVotedSpan.click();
+      const persisted = await clickAndAwaitVotePost(page, async () => { await byVotedSpan.click(); return true; });
       await mutationDelay();
-      return true;
+      return persisted;
     }
   }
 
@@ -407,9 +452,9 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
   if ((await byOnclick.count()) > 0) {
     const visible = await byOnclick.isVisible().catch(() => false);
     if (visible) {
-      await byOnclick.click();
+      const persisted = await clickAndAwaitVotePost(page, async () => { await byOnclick.click(); return true; });
       await mutationDelay();
-      return true;
+      return persisted;
     }
   }
 
@@ -419,13 +464,13 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
     `tr[id="book_${bookId}"] a:has-text("remove"), tr.bookalike:has(a[href*="/book/show/${bookId}"]) a:has-text("remove")`
   ).first();
   if ((await byRow.count()) > 0 && await byRow.isVisible().catch(() => false)) {
-    await byRow.click();
+    const persisted = await clickAndAwaitVotePost(page, async () => { await byRow.click(); return true; });
     await mutationDelay();
-    return true;
+    return persisted;
   }
 
   // Last resort: JS click, scoped to the book's own voted span / row.
-  const clicked = await page.evaluate((id) => {
+  const persisted = await clickAndAwaitVotePost(page, () => page.evaluate((id) => {
     const isRemoveLink = (el: Element): boolean => {
       const txt = (el.textContent || '').trim().toLowerCase();
       const onclick = (el.getAttribute('onclick') || '');
@@ -452,10 +497,9 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
     if (!a || !isVisible(a)) return false;
     a.click();
     return true;
-  }, String(bookId)).catch(() => false);
-  if (!clicked) return false;
+  }, String(bookId)).catch(() => false));
   await mutationDelay();
-  return true;
+  return persisted;
 }
 
 async function ensureOnAddBooksSearchTab(page: Page, listId: string): Promise<void> {
@@ -464,31 +508,106 @@ async function ensureOnAddBooksSearchTab(page: Page, listId: string): Promise<vo
     await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
     await page.waitForTimeout(1500);
   }
-  const searchTab = page.locator('#SearchLink');
-  if (await searchTab.count() > 0) {
-    await searchTab.click().catch(() => {});
-    await page.waitForTimeout(1000);
+  // The Add Books panel (and its Search form) is rendered in the initial HTML;
+  // only open the tab if it is genuinely missing (avoids a navigation per add).
+  if ((await page.locator('#list_add_books_form').count()) === 0) {
+    const addTab = page.locator('#Add_Books_To_This_ListLink');
+    if ((await addTab.count()) > 0) {
+      await addTab.click().catch(() => {});
+      await page.waitForTimeout(1500);
+    }
   }
 }
 
-async function addBookByIsbn(page: Page, listId: string, isbn: string): Promise<{ ok: boolean; reason: string }> {
-  await ensureOnAddBooksSearchTab(page, listId);
-  // Fill search query (may be hidden by tab CSS; use JS as fallback)
-  let query = page.locator('#searchTabQuery');
-  if (await query.count() === 0) {
-    // Recovery: page may be stuck after a timeout; reload list page and reopen Search tab once.
-    try {
-      await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-      await page.waitForTimeout(1500);
-      const searchTab = page.locator('#SearchLink');
-      if (await searchTab.count() > 0) await searchTab.click().catch(() => {});
-      await page.waitForTimeout(1000);
-    } catch {
-      // fall through to check below
-    }
-    query = page.locator('#searchTabQuery');
+// Goodreads gates the add-search on the *work's* publication date. When that
+// date is missing, the search result says "not published during this year" and
+// omits the vote button, even though the edition itself is published in-year.
+// The vote endpoint accepts the same book, so fall back to posting the vote
+// form directly — exactly what addBook()/submit_votes() do in the browser.
+async function addBookDirect(
+  page: Page,
+  listId: string,
+  bookId: string,
+  reasonText: string,
+): Promise<{ ok: boolean; reason: string }> {
+  if (!page.url().includes(`/list/show/${listId}`) || (await page.locator('#voteForm').count()) === 0) {
+    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await page.waitForTimeout(1500);
   }
-  if (await query.count() === 0) return { ok: false, reason: 'searchTabQuery not found' };
+
+  const slots = await page.evaluate(() => {
+    const byIndex: string[] = [];
+    for (const input of Array.from(document.querySelectorAll('#voteForm input[name^="books["]')) as HTMLInputElement[]) {
+      const match = (input.name || '').match(/books\[(\d+)\]/);
+      if (!match) continue;
+      byIndex[Number(match[1])] = input.value || '';
+    }
+    return byIndex;
+  }).catch(() => null);
+  if (!slots) return { ok: false, reason: 'voteForm not found' };
+
+  const target = String(bookId);
+  if (slots.some((value) => String(value ?? '').trim() === target)) {
+    return { ok: true, reason: 'already in vote form' };
+  }
+  const slot = nextVoteSlot(slots);
+  if (slot === null) return { ok: false, reason: 'vote cap reached (100 slots full)' };
+
+  const votePath = listVotePath(page.url(), listId);
+  const result = await page.evaluate(async ({ votePath, slot, bookId, reasonText }) => {
+    const form = document.querySelector('#voteForm') as HTMLFormElement | null;
+    if (!form) return { status: 0, error: 'voteForm not found' };
+    const body = new URLSearchParams();
+    for (const el of Array.from(form.elements) as HTMLInputElement[]) {
+      if (!el.name || el.disabled) continue;
+      if (el.type === 'checkbox' || el.type === 'radio') {
+        if (el.checked) body.append(el.name, el.value);
+        continue;
+      }
+      body.append(el.name, el.value ?? '');
+    }
+    body.set(`books[${slot}]`, String(bookId));
+    body.set(`comments[${slot}]`, reasonText);
+    const response = await fetch(votePath, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'X-Requested-With': 'XMLHttpRequest',
+        Accept: 'text/javascript, text/html, application/xml, text/xml, */*',
+      },
+      body,
+    });
+    return { status: response.status };
+  }, { votePath, slot, bookId: target, reasonText }).catch((err: any) => ({ status: 0, error: String(err?.message || err) }));
+
+  if (result.status !== 200) {
+    return { ok: false, reason: `direct add POST failed (${result.status || result.error || 'no response'})` };
+  }
+
+  // Mirror the add in the page's form state so the next direct add uses the next
+  // slot and a later submit never drops this book.
+  await page.evaluate(({ slot, bookId, reasonText }) => {
+    const form = document.querySelector('#voteForm');
+    const input = form?.querySelector(`input[name="books[${slot}]"]`) as HTMLInputElement | null;
+    const comment = form?.querySelector(`#comments_${slot}`) as HTMLTextAreaElement | null;
+    if (input) input.value = String(bookId);
+    if (comment) comment.value = reasonText;
+    const pageWindow = window as any;
+    if (typeof pageWindow.num_books === 'number' && pageWindow.num_books <= slot) pageWindow.num_books = slot + 1;
+  }, { slot, bookId: target, reasonText }).catch(() => {});
+  return { ok: true, reason: 'added via direct vote POST (work date missing from Goodreads search)' };
+}
+
+async function addBookByIsbn(
+  page: Page,
+  listId: string,
+  isbn: string,
+  target: { bookId: string; reasonText: string },
+): Promise<{ ok: boolean; reason: string }> {
+  await ensureOnAddBooksSearchTab(page, listId);
+  const query = page.locator('#searchTabQuery');
+  if ((await query.count()) === 0) return addBookDirect(page, listId, target.bookId, target.reasonText);
+  // The search form lives in a hidden tab panel, so fill via JS when needed.
   const filled = await query.fill(isbn, { timeout: 3000 }).then(() => true).catch(() => false);
   if (!filled) {
     await page.evaluate((value) => {
@@ -496,49 +615,64 @@ async function addBookByIsbn(page: Page, listId: string, isbn: string): Promise<
       if (q) { q.value = value; q.dispatchEvent(new Event('input', { bubbles: true })); }
     }, isbn);
   }
-  // submit search
+
+  // Submit and wait for the search POST instead of guessing a delay.
+  const searched = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && /\/list\/book_search\//.test(response.url()),
+    { timeout: 25_000 },
+  ).then((response) => response.ok()).catch(() => false);
   const submit = page.locator('#list_add_books_form input[type="submit"]');
-  if (await submit.count() > 0 && await submit.isVisible().catch(() => false)) {
-    await submit.click();
+  if ((await submit.count()) > 0 && await submit.isVisible().catch(() => false)) {
+    await submit.click().catch(() => {});
   } else {
     await page.evaluate(() => {
       const form = document.querySelector('#list_add_books_form') as HTMLFormElement | null;
       if (form) form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
   }
-  await page.waitForTimeout(2500);
+  if (!(await searched)) return addBookDirect(page, listId, target.bookId, target.reasonText);
+  await page.waitForTimeout(400);
 
   // find a vote button in search results
   const voteBtn = page.locator('#searchResults a[id^="search_vote_link_"], #searchResults a.gr-button:has-text("Vote For This Book")').first();
-  if (await voteBtn.count() === 0) {
-    // maybe already added / different text
-    const already = await page.locator('#searchResults').innerText().catch(() => '');
-    if (/added to your list/i.test(already)) return { ok: true, reason: 'already added (search result indicates added)' };
-    return { ok: false, reason: 'no vote button in search results' };
+  if ((await voteBtn.count()) === 0) {
+    const resultsText = await page.locator('#searchResults').innerText().catch(() => '');
+    if (/added to your list/i.test(resultsText)) return { ok: true, reason: 'already added (search result indicates added)' };
+    // Covers "not published during this year" (missing work publication date).
+    return addBookDirect(page, listId, target.bookId, target.reasonText);
   }
   const targetBookId = await voteBtn.evaluate((el) => {
     const id = (el.getAttribute('id') || '').match(/search_vote_link_(\d+)/);
     return id ? id[1] : '';
   }).catch(() => '');
 
-  const visible = await voteBtn.isVisible().catch(() => false);
-  if (visible) {
-    await voteBtn.click();
-  } else {
-    // Fallback: element exists but may be considered not visible by Playwright; click via JS.
-    const clicked = await page.evaluate(() => {
+  const alreadyListed = targetBookId
+    ? await page.evaluate((bookId) => {
+        const remove = document.querySelector(`#search_remove_link_${bookId}`) as HTMLElement | null;
+        if (!remove) return false;
+        const style = getComputedStyle(remove);
+        return style.display !== 'none' && style.visibility !== 'hidden';
+      }, targetBookId).catch(() => false)
+    : false;
+  if (alreadyListed) return { ok: true, reason: 'already added (search result shows added to your list)' };
+
+  const persisted = await clickAndAwaitVotePost(page, async () => {
+    const visible = await voteBtn.isVisible().catch(() => false);
+    if (visible) { await voteBtn.click(); return true; }
+    // Fallback: element exists but may be considered not visible by Playwright.
+    return await page.evaluate(() => {
       const el = document.querySelector('#searchResults a[id^="search_vote_link_"]') as HTMLElement | null
         || Array.from(document.querySelectorAll('#searchResults a.gr-button')).find(a => (a.textContent||'').includes('Vote For This Book')) as HTMLElement | null;
       if (!el) return false;
       el.click();
       return true;
     });
-    if (!clicked) return { ok: false, reason: 'vote button found but could not click' };
-  }
+  });
+
   // Verify: Goodreads typically swaps vote link for remove link / shows added state.
   let confirmed = '';
   for (let i = 0; i < 6; i++) {
-    await page.waitForTimeout(750);
+    await page.waitForTimeout(500);
     confirmed = await page.evaluate((bookId) => {
       if (bookId) {
         const remove = document.querySelector(`#search_remove_link_${bookId}`) as HTMLElement | null;
@@ -558,8 +692,9 @@ async function addBookByIsbn(page: Page, listId: string, isbn: string): Promise<
   }
 
   await mutationDelay();
-  if (confirmed) return { ok: true, reason: `voted via search result (${confirmed})` };
-  return { ok: false, reason: 'clicked vote but no confirmation in search results (not counted as added)' };
+  if (persisted && confirmed) return { ok: true, reason: `voted via search result (${confirmed})` };
+  if (persisted) return { ok: true, reason: 'voted via search result (saved, no UI confirmation)' };
+  return { ok: false, reason: 'clicked vote but no confirmation (save POST did not complete)' };
 }
 
 async function setReasonsForTargetsOnList(
@@ -598,8 +733,9 @@ async function setReasonsForTargetsOnList(
           if (!ta) return { status: 'error', reason: `comment textarea not found for index ${n}` };
           const existing = (ta.value || '').trim();
           if (existing === reason) return { status: 'already', reason: `comments[${n}]` };
+          // Do NOT dispatch change here: the textarea's onchange fires
+          // submit_votes() per book. Set every reason, then save once below.
           ta.value = reason;
-          ta.dispatchEvent(new Event('change', { bubbles: true }));
           return { status: 'set', reason: `comments[${n}]` };
         }
         return { status: 'missing', reason: 'book not found in voteForm' };
@@ -607,8 +743,6 @@ async function setReasonsForTargetsOnList(
 
       if (result.status === 'set') {
         stats.set++;
-        console.log(chalk.green(`    [ok] reason set #${target.targetRank} [${target.bookId}]`));
-        await mutationDelay();
       } else if (result.status === 'already') {
         stats.already++;
       } else if (result.status === 'missing') {
@@ -621,6 +755,22 @@ async function setReasonsForTargetsOnList(
       stats.errors++;
       console.log(chalk.yellow(`    [warn] reason error #${target.targetRank} [${target.bookId}]: ${String(err?.message || err).slice(0, 120)}`));
     }
+  }
+
+  if (stats.set > 0) {
+    const persisted = await clickAndAwaitVotePost(page, () => page.evaluate(() => {
+      const submitVotes = (window as any).submit_votes;
+      if (typeof submitVotes !== 'function') return false;
+      submitVotes();
+      return true;
+    }));
+    if (persisted) {
+      console.log(chalk.green(`    [ok] saved ${stats.set} reason(s)`));
+    } else {
+      stats.errors++;
+      console.log(chalk.yellow('    [warn] reason pass: save POST did not complete; reasons may not persist'));
+    }
+    await mutationDelay();
   }
   return stats;
 }
@@ -638,47 +788,46 @@ async function reorderVotesOnPage(page: Page, listId: string, desiredBookIdsInOr
 
   const missing: string[] = [];
   let moved = 0;
-  // Apply desired positions in reverse? safer to set explicit target positions one by one.
-  // We'll compute desired rank for each bookId present.
   const desiredPos = new Map<string, number>();
   desiredBookIdsInOrder.forEach((id, i) => desiredPos.set(String(id), i + 1));
 
-  // Iterate desired order and set each book's position field to its target rank.
   for (const bookId of desiredBookIdsInOrder) {
     const target = desiredPos.get(String(bookId));
     if (!target) continue;
-    const res = await page.evaluate(({ bookId, target }) => {
+
+    // Read-only probe: locate the slot and current rank without triggering a
+    // submit, so books that are already in place do not wait for a POST.
+    const probe = await page.evaluate(({ bookId }) => {
       const form = document.querySelector('#voteForm');
-      if (!form) return { ok: false, reason: 'no form' };
+      if (!form) return { status: 'no-form' as const };
       const bookInputs = Array.from(form.querySelectorAll('input[name^="books["]')) as HTMLInputElement[];
       for (const inp of bookInputs) {
         if ((inp.value || '').trim() !== String(bookId)) continue;
         const m = inp.name.match(/books\[(\d+)\]/);
         if (!m) continue;
-        const n = m[1];
-        const rank = form.querySelector(`#book_number_field_${n}`) as HTMLInputElement | null;
-        if (!rank) return { ok: false, reason: 'no rank input' };
-        const current = parseInt(rank.value, 10);
-        if (current === target) return { ok: true, changed: false, reason: 'already' };
-        rank.focus();
-        rank.value = String(target);
-        rank.dispatchEvent(new Event('change', { bubbles: true }));
-        // also try Enter keypress which the page hooks
-        rank.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', bubbles: true }));
-        return { ok: true, changed: true, reason: `set ${current}->${target}` };
+        const rank = form.querySelector(`#book_number_field_${m[1]}`) as HTMLInputElement | null;
+        if (!rank) return { status: 'no-rank' as const };
+        return { status: 'ok' as const, index: m[1], current: parseInt(rank.value, 10) };
       }
-      return { ok: false, reason: 'book not found in voteForm' };
-    }, { bookId: String(bookId), target });
+      return { status: 'missing' as const };
+    }, { bookId: String(bookId) });
 
-    if (!res.ok && res.reason === 'book not found in voteForm') {
-      missing.push(bookId);
-      continue;
-    }
-    if (res.ok && (res as any).changed) {
-      moved++;
-      await page.waitForTimeout(800); // let page reorder settle
-      await mutationDelay();
-    }
+    if (probe.status === 'missing') { missing.push(bookId); continue; }
+    if (probe.status !== 'ok' || probe.current === target) continue;
+
+    // changeNumber() swaps the vote order and calls submit_votes(); wait for
+    // that POST or the reorder is lost on the next navigation.
+    const persisted = await clickAndAwaitVotePost(page, () => page.evaluate(({ index, target }) => {
+      const field = document.getElementById(`book_number_field_${index}`) as HTMLInputElement | null;
+      const changeNumber = (window as any).changeNumber;
+      if (!field || typeof changeNumber !== 'function') return false;
+      field.value = String(target);
+      changeNumber(field, index);
+      return true;
+    }, { index: probe.index, target }));
+    if (persisted) moved++;
+    await page.waitForTimeout(300);
+    await mutationDelay();
   }
   return { moved, missing };
 }
@@ -809,7 +958,10 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
       const startedAt = Date.now();
       console.log(chalk.gray(`  add #${addition.targetRank} [${addition.bookId}] ${addition.title} isbn=${addition.preferredIsbn}`));
       try {
-        const result = await addBookByIsbn(page, listId, addition.preferredIsbn);
+        const result = await addBookByIsbn(page, listId, addition.preferredIsbn, {
+          bookId: addition.bookId,
+          reasonText: addition.reasonText,
+        });
         const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (result.ok) {
           addedCount++;
@@ -855,6 +1007,20 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     const reorder = await reorderVotesOnPage(page, listId, desired);
     console.log(chalk.green(`    reorder done: moved=${reorder.moved} missingFromVoteForm=${reorder.missing.length}`));
     if (reorder.missing.length > 0) console.log(chalk.yellow(`    missing from voteForm: ${reorder.missing.join(', ')}`));
+
+    // 5) Verification: the #voteForm on page 1 holds every one of my votes, so
+    // the number of filled `books[n]` slots is the server-side total after the
+    // mutations above. Compare against the intended target set.
+    const expectedVotes = plan.votableTargets.length;
+    const filledVotes = await page.evaluate(() => {
+      const inputs = Array.from(document.querySelectorAll('#voteForm input[name^="books["]')) as HTMLInputElement[];
+      return inputs.filter((input) => (input.value || '').trim() !== '').length;
+    }).catch(() => -1);
+    if (filledVotes === expectedVotes) {
+      console.log(chalk.green(`    verification: ${filledVotes}/${expectedVotes} vote(s) saved`));
+    } else {
+      console.log(chalk.yellow(`    verification: ${filledVotes === -1 ? 'could not read voteForm' : `${filledVotes}/${expectedVotes} vote(s) saved`} — rerun if this differs`));
+    }
 
     console.log(chalk.cyan.bold('=== APPLY COMPLETE (verify manually in browser) ==='));
   } finally {

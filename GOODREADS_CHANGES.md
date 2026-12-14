@@ -3,6 +3,30 @@
 Record whenever Goodreads changes a page in a way that forces a code change.
 Newest entry on top. Timestamp format: `YYYY/MM/DD HH:MM` (local time).
 
+## 2026/12/13 16:25 — List page: mutations POST async; add-search gated on work date
+
+Not a site change, but two list-page behaviours were being mis-handled and made
+`--apply` silently under-vote:
+
+1. `removeBook()`, `addBook()`/`submit_votes()`, `changeNumber()` and the
+   `comments[n]` `onchange` handler all POST the whole `#voteForm` to
+   `/list/vote/<list>`. Those posts are asynchronous: navigating to the next book
+   before the request finished cancelled it, so only ~39 of 46 logged removals
+   persisted. Fix: every remove/reason/reorder/add waits for the `/list/vote/`
+   POST (`clickAndAwaitVotePost`); the reason pass now sets all `comments[n]`
+   values and saves once instead of one `submit_votes()` per book; reorder probes
+   the current rank and calls `changeNumber()` only when a move is needed.
+
+2. The Add-Books search gates on the **work's** `publicationTime`. When Goodreads
+   has no work date (e.g. Unhinged `249336378`, Just for the Plot `247321129`),
+   the result says "not published during this year" and omits
+   `search_vote_link_*`, even though the edition is published in-year. The vote
+   endpoint still accepts the book, so when the search result has no vote button
+   we post the vote form directly (`addBookDirect`) into the next empty
+   `books[n]` slot. No throttling/pacing change; still 500–1500 ms between
+   mutations and no retries on 202/403.
+
+
 ## 2026/12/13 10:58 — List page: hidden voted span; annual voter skips listed works
 
 Not a site change. List rows render `<span id="list_book_voted_<id>"
