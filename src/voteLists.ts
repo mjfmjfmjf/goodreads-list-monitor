@@ -168,11 +168,12 @@ function upsertListPageFromHtml(listId: string, html: string, pageNum: number): 
   return { title: parsed.title, booksCount: parsed.books.length, totalPages: parsed.totalPages, hasNextPage: parsed.hasNextPage, walkablePages: parsed.walkablePages };
 }
 
-async function readListNormallyHttp(listId: string): Promise<{ title: string; pagesRead: number; booksSeen: number }> {
+async function readListNormallyHttp(listId: string): Promise<{ title: string; pagesRead: number; booksSeen: number; myVotedBookIds: Set<string>; votesDetected: boolean }> {
   const cookie = loadConfig()?.cookie;
   let pagesRead = 0;
   let booksSeen = 0;
   let title = '';
+  const myVotedBookIds = new Set<string>();
   for (let pageNum = 1; pageNum <= MAX_LIST_PAGE_NUMBER; pageNum++) {
     const fetched = await fetchListPageHttp(listId, pageNum, cookie);
     if (fetched.error) {
@@ -185,6 +186,9 @@ async function readListNormallyHttp(listId: string): Promise<{ title: string; pa
     if (isCaptchaPage(html)) {
       throw new Error(`CAPTCHA / human-verification detected on list ${listId} page ${pageNum} (HTTP read). Re-run with browser mode or solve manually.`);
     }
+    // With the session cookie the page renders a visible
+    // `list_book_voted_<id>` span only for books this user voted for.
+    for (const id of detectMyVotedBookIdsFromHtml(html)) myVotedBookIds.add(id);
     const parsed = upsertListPageFromHtml(listId, html, pageNum);
     title = parsed.title || title;
     pagesRead++;
@@ -196,7 +200,7 @@ async function readListNormallyHttp(listId: string): Promise<{ title: string; pa
     console.log(chalk.gray(`   (Waiting ${(pMs / 1000).toFixed(2)}s...)`));
     await sleep(pMs);
   }
-  return { title, pagesRead, booksSeen };
+  return { title, pagesRead, booksSeen, myVotedBookIds, votesDetected: Boolean(cookie) };
 }
 
 async function readListNormally(context: BrowserContext, listId: string): Promise<{ title: string; pagesRead: number; booksSeen: number; myVotedBookIds: Set<string> }> {
@@ -1041,7 +1045,7 @@ async function runOne(
   console.log(chalk.cyan.bold(`\n📋 ${label}: year=${year} list=${listId} ${apply ? 'APPLY' : 'dryRun=true'}`));
 
   // Read list (HTTP for dry-run, Playwright for apply).
-  let read: { title: string; pagesRead: number; booksSeen: number; myVotedBookIds?: Set<string> };
+  let read: { title: string; pagesRead: number; booksSeen: number; myVotedBookIds?: Set<string>; votesDetected?: boolean };
   if (apply) {
     if (!context) throw new Error('Browser context required for --apply');
     read = await readListNormally(context, listId);
@@ -1057,9 +1061,10 @@ async function runOne(
     minAvg: options.minAvg !== undefined ? Number(options.minAvg) : 4.5,
     minRatings: options.minRatings !== undefined ? Number(String(options.minRatings).replace(/,/g, '')) : 1000,
   });
-  // My votes: collected during Playwright read in apply mode.
-  const myVotedBookIds = apply ? (read.myVotedBookIds ?? new Set<string>()) : new Set<string>();
-  if (apply) {
+  // My votes: collected during the read (Playwright in apply, HTTP+cookie in dry-run).
+  const myVotedBookIds = read.myVotedBookIds ?? new Set<string>();
+  const votesDetected = apply || read.votesDetected === true;
+  if (votesDetected) {
     console.log(chalk.gray(`   Detected ${myVotedBookIds.size} my-voted book(s) on this list.`));
   }
 
@@ -1069,7 +1074,7 @@ async function runOne(
     targetBooks,
     existingBooks,
     myVotedBookIds,
-    myVotesDetected: apply,
+    myVotesDetected: votesDetected,
     voteBudget: 100,
     annualEligibility: options.annualLists === true,
   });
