@@ -37,6 +37,45 @@ export interface VoteListsOptions {
 }
 
 const NAV_TIMEOUT_MS = 45_000;
+// One retry after a cooldown is allowed for a stalled page (Goodreads hang or
+// aborted navigation). Interstitials (202/403/429) and a closed browser are not
+// retried — those need a human/state change, and retrying would be ruder.
+const RETRY_COOLDOWN_MS = 65_000;
+
+function errorText(error: unknown): string {
+  return String((error as any)?.message ?? error);
+}
+
+export function isBrowserClosedError(error: unknown): boolean {
+  return /Target page, context or browser has been closed|Target closed|browser has been closed|Opening in existing browser session|kill EPERM/i.test(errorText(error));
+}
+
+export function isRetryableNavError(error: unknown): boolean {
+  const text = errorText(error);
+  if (isBrowserClosedError(error)) return false;
+  if (/interstitial/.test(text) || /Received (202|403|429)/.test(text)) return false;
+  return /hung|Timeout|timed out|ERR_ABORTED|net::|ECONNRESET|socket hang up|ECONNREFUSED/i.test(text);
+}
+
+function listPathLabel(url: string): string {
+  return url.replace('https://www.goodreads.com', '');
+}
+
+// Navigate to a list page, retrying a transient stall once after a cooldown.
+// Throws the original error when it is not retryable (202/403/429 interstitial,
+// closed browser) or when the single retry also fails.
+async function gotoListPageWithRetry(page: Page, url: string): Promise<void> {
+  try {
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    return;
+  } catch (err) {
+    if (!isRetryableNavError(err)) throw err;
+    console.log(chalk.yellow(`   navigation ${listPathLabel(url)} failed (${errorText(err).slice(0, 120)})`));
+    console.log(chalk.yellow(`   cooling down ${RETRY_COOLDOWN_MS / 1000}s, then retrying once...`));
+  }
+  await sleep(RETRY_COOLDOWN_MS);
+  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+}
 
 function listUrl(listId: string, pageNum: number): string {
   const base = `https://www.goodreads.com/list/show/${listId}`;
@@ -204,7 +243,7 @@ async function readListNormallyHttp(listId: string): Promise<{ title: string; pa
 }
 
 async function readListNormally(context: BrowserContext, listId: string): Promise<{ title: string; pagesRead: number; booksSeen: number; myVotedBookIds: Set<string> }> {
-  const page = await context.newPage();
+  let page = await context.newPage();
   let pagesRead = 0;
   let booksSeen = 0;
   let title = '';
@@ -212,7 +251,18 @@ async function readListNormally(context: BrowserContext, listId: string): Promis
   try {
     page.setDefaultTimeout(30000);
     for (let pageNum = 1; pageNum <= MAX_LIST_PAGE_NUMBER; pageNum++) {
-      const fetched = await fetchListPage(page, listId, pageNum);
+      let fetched = await fetchListPage(page, listId, pageNum);
+      if (fetched.error && isRetryableNavError(fetched.error)) {
+        // A stalled page can leave the current tab unusable; retry on a fresh
+        // page so the half-finished navigation cannot race the retry.
+        console.log(chalk.yellow(`   list ${listId} page ${pageNum}: ${fetched.error.slice(0, 140)}`));
+        console.log(chalk.yellow(`   cooling down ${RETRY_COOLDOWN_MS / 1000}s, then retrying once with a fresh page...`));
+        await sleep(RETRY_COOLDOWN_MS);
+        await page.close().catch(() => {});
+        page = await context.newPage();
+        page.setDefaultTimeout(30000);
+        fetched = await fetchListPage(page, listId, pageNum);
+      }
       if (fetched.error) {
         throw new Error(`Failed to read list ${listId} page ${pageNum}: ${fetched.error}`);
       }
@@ -509,7 +559,7 @@ async function removeVoteForBook(page: Page, bookId: string): Promise<boolean> {
 async function ensureOnAddBooksSearchTab(page: Page, listId: string): Promise<void> {
   const onList = page.url().includes(`/list/show/${listId}`);
   if (!onList) {
-    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await gotoListPageWithRetry(page, listUrl(listId, 1));
     await page.waitForTimeout(1500);
   }
   // The Add Books panel (and its Search form) is rendered in the initial HTML;
@@ -535,8 +585,13 @@ async function addBookDirect(
   reasonText: string,
 ): Promise<{ ok: boolean; reason: string }> {
   if (!page.url().includes(`/list/show/${listId}`) || (await page.locator('#voteForm').count()) === 0) {
-    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-    await page.waitForTimeout(1500);
+    try {
+      await gotoListPageWithRetry(page, listUrl(listId, 1));
+      await page.waitForTimeout(1500);
+    } catch (err) {
+      if (isBrowserClosedError(err)) throw err;
+      return { ok: false, reason: `direct add: list page unavailable (${errorText(err).slice(0, 100)})` };
+    }
   }
 
   const slots = await page.evaluate(() => {
@@ -708,10 +763,11 @@ async function setReasonsForTargetsOnList(
 ): Promise<{ set: number; already: number; missing: number; errors: number }> {
   const stats = { set: 0, already: 0, missing: 0, errors: 0 };
   try {
-    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+    await gotoListPageWithRetry(page, listUrl(listId, 1));
     await page.waitForTimeout(1500);
   } catch (err: any) {
-    console.log(chalk.yellow(`    reason pass: could not load list page (${String(err?.message || err).slice(0, 120)})`));
+    if (isBrowserClosedError(err)) throw err;
+    console.log(chalk.yellow(`    reason pass: could not load list page (${errorText(err).slice(0, 120)})`));
     stats.errors = targets.length;
     return stats;
   }
@@ -781,13 +837,16 @@ async function setReasonsForTargetsOnList(
 
 async function reorderVotesOnPage(page: Page, listId: string, desiredBookIdsInOrder: string[]): Promise<{ moved: number; missing: string[] }> {
   // Reorder by setting rank inputs in voteForm. Only for books present in form.
-  if (!page.url().includes(`/list/show/${listId}`)) {
-    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-    await page.waitForTimeout(1500);
-  }
-  if ((await page.locator('#voteForm').count()) === 0) {
-    await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
-    await page.waitForTimeout(1500);
+  try {
+    if (!page.url().includes(`/list/show/${listId}`) || (await page.locator('#voteForm').count()) === 0) {
+      await gotoListPageWithRetry(page, listUrl(listId, 1));
+      await page.waitForTimeout(1500);
+    }
+  } catch (err) {
+    if (isBrowserClosedError(err)) throw err;
+    // Reorder is cosmetic relative to the saved votes: keep them and report.
+    console.log(chalk.yellow(`    reorder: could not load list page (${errorText(err).slice(0, 120)}); skipping reorder (votes are saved)`));
+    return { moved: 0, missing: [] };
   }
 
   const missing: string[] = [];
@@ -901,6 +960,9 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
     page.setDefaultTimeout(30000);
     console.log(chalk.cyan.bold('\n=== APPLYING VOTE MUTATIONS ==='));
     console.log(chalk.yellow('Safety: 500-1500ms delay after each add/remove/reorder command. Removals only when safe (would not leave 0 votes).'));
+    // List pages install `window.onbeforeunload = confirmExit`, which prompts
+    // when a save is pending. Accept the dialog so navigation is never blocked.
+    page.on('dialog', (dialog) => { dialog.accept().catch(() => {}); });
 
     // 1) Removals (safe only), bottom-up so positions stay stable.
     const myVoteCount = plan.myVotedBookIds.size;
@@ -929,12 +991,12 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
       const pageNum = pos && pos > 0 ? Math.ceil(pos / 100) : 1;
       console.log(chalk.gray(`  remove [${removal.bookId}] ${removal.title ?? ''} (votes=${removal.currentVotes ?? '?'}, page=${pageNum})`));
       try {
-        await page.goto(listUrl(listId, pageNum), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+        await gotoListPageWithRetry(page, listUrl(listId, pageNum));
         await page.waitForTimeout(1200);
         let ok = await removeVoteForBook(page, removal.bookId);
         if (!ok && pageNum !== 1) {
           // Fallback: try page 1 in case position is stale.
-          await page.goto(listUrl(listId, 1), { waitUntil: 'domcontentloaded', timeout: NAV_TIMEOUT_MS });
+          await gotoListPageWithRetry(page, listUrl(listId, 1));
           await page.waitForTimeout(1200);
           ok = await removeVoteForBook(page, removal.bookId);
         }
@@ -942,8 +1004,9 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
         if (ok) { removedCount++; console.log(chalk.green(`    [ok] removed ${removal.bookId} (${elapsedS}s)`)); }
         else console.log(chalk.yellow(`    [skip] could not remove ${removal.bookId} (not found/visible on page ${pageNum}, ${elapsedS}s)`));
       } catch (err: any) {
+        if (isBrowserClosedError(err)) throw err;
         const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
-        console.log(chalk.yellow(`    [error] remove failed for ${removal.bookId}, continuing: ${String(err?.message || err).slice(0, 160)} (${elapsedS}s)`));
+        console.log(chalk.yellow(`    [error] remove failed for ${removal.bookId}, continuing: ${errorText(err).slice(0, 160)} (${elapsedS}s)`));
       }
     }
 
@@ -982,10 +1045,11 @@ async function applyMutations(context: BrowserContext, listId: string, plan: Ret
           }
         }
       } catch (err: any) {
+        if (isBrowserClosedError(err)) throw err;
         addErrors++;
         consecutiveAddFailures++;
         const elapsedS = ((Date.now() - startedAt) / 1000).toFixed(2);
-        console.log(chalk.yellow(`    [error] ${String(err?.message || err).slice(0, 160)} (${elapsedS}s)`));
+        console.log(chalk.yellow(`    [error] ${errorText(err).slice(0, 160)} (${elapsedS}s)`));
         if (consecutiveAddFailures >= 2) {
           console.log(chalk.red(`    ⛔ Stopping additions after ${consecutiveAddFailures} consecutive failures. Verify list state before rerunning.`));
           break;
@@ -1148,8 +1212,24 @@ export async function runVoteLists(options: VoteListsOptions = {}): Promise<void
       }
     }
 
+    const failures: Array<{ year: number; listId: string; error: string }> = [];
     for (const mapping of mappings) {
-      await runOne(context, mapping.year, mapping.listId, { ...options, dryRun, apply }, annualTargets?.get(mapping.year));
+      try {
+        await runOne(context, mapping.year, mapping.listId, { ...options, dryRun, apply }, annualTargets?.get(mapping.year));
+      } catch (err) {
+        const message = errorText(err);
+        failures.push({ year: mapping.year, listId: mapping.listId, error: message });
+        console.log(chalk.red(`\n❌ year=${mapping.year} list=${mapping.listId} failed: ${message.slice(0, 220)}`));
+        if (isBrowserClosedError(err)) {
+          console.log(chalk.red('   Browser/context is gone; stopping this run.'));
+          break;
+        }
+        console.log(chalk.yellow('   Continuing with the next list (this list can be rerun).'));
+      }
+    }
+    if (failures.length > 0) {
+      console.log(chalk.red(`\n${failures.length} list(s) failed: ${failures.map((f) => `${f.year}:${f.listId}`).join(', ')}. Rerun to retry them.`));
+      throw new Error(`${failures.length} list(s) failed: ${failures.map((f) => `${f.year}:${f.listId}`).join(', ')}`);
     }
   } catch (err) {
     hadError = true;

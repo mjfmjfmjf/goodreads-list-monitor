@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { detectMyVotedBookIdsFromHtml, listVotePath, nextVoteSlot } from './voteLists.ts';
+import {
+  detectMyVotedBookIdsFromHtml,
+  isBrowserClosedError,
+  isRetryableNavError,
+  listVotePath,
+  nextVoteSlot,
+} from './voteLists.ts';
 
 function span(id: string, extra = ''): string {
   return `<span id="list_book_voted_${id}"${extra}> added to your list (<span class="place"></span>) <a href="#" onclick="removeBookById(${id}); return false;">remove</a> </span>`;
@@ -76,5 +82,38 @@ describe('listVotePath', () => {
   it('falls back to the given id when the URL has no /list/show/ segment', () => {
     expect(listVotePath('https://www.goodreads.com/list/show', '350755'))
       .toBe('/list/vote/350755');
+  });
+});
+
+describe('isRetryableNavError', () => {
+  it('retries a stalled page once after cooldown', () => {
+    expect(isRetryableNavError(new Error('fetchListPage hung > 45s (Goodreads page hang)'))).toBe(true);
+    expect(isRetryableNavError(new Error('page.goto: Timeout 45000ms exceeded.'))).toBe(true);
+    expect(isRetryableNavError(new Error('page.goto: net::ERR_ABORTED at https://www.goodreads.com/list/show/76'))).toBe(true);
+  });
+
+  it('never retries anti-bot interstitials', () => {
+    expect(isRetryableNavError(new Error('Received 202 interstitial'))).toBe(false);
+    expect(isRetryableNavError(new Error('Received 403 interstitial'))).toBe(false);
+    expect(isRetryableNavError(new Error('Received 429 interstitial'))).toBe(false);
+  });
+
+  it('never retries with a closed browser', () => {
+    expect(isRetryableNavError(new Error('Target page, context or browser has been closed'))).toBe(false);
+  });
+
+  it('ignores unrelated errors', () => {
+    expect(isRetryableNavError(new Error('Unexpected token in JSON'))).toBe(false);
+  });
+});
+
+describe('isBrowserClosedError', () => {
+  it('recognises a closed context or conflicting profile', () => {
+    expect(isBrowserClosedError(new Error('Target page, context or browser has been closed'))).toBe(true);
+    expect(isBrowserClosedError(new Error('browserType.launchPersistentContext: Opening in existing browser session.'))).toBe(true);
+  });
+
+  it('does not treat a timeout as a closed browser', () => {
+    expect(isBrowserClosedError(new Error('page.goto: Timeout 45000ms exceeded.'))).toBe(false);
   });
 });
